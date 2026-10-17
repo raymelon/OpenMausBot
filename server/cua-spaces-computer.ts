@@ -182,7 +182,7 @@ export function cuaSpaceTarget(base: LocalVmTarget, os: VmOs, title?: string): L
   };
 }
 
-function requireSpace(target: LocalVmTarget): { name: string; os: VmOs; title?: string } {
+function requireSpace(target: LocalVmTarget): { name: string; os: VmOs; title?: string; attach?: boolean } {
   if (!target.space) throw new Error("not a Cua Space target");
   return target.space;
 }
@@ -259,9 +259,9 @@ async function listSpaces(deps: CuaDeps, cli: string): Promise<SpaceEntry[]> {
   const live = deps === liveDeps;
   if (live && listCache && Date.now() - listCache.at < LIST_TTL_MS) return listCache.entries;
   const entries = deps.run(cli, ["sb", "ls", "--local", "--json", "--embedded"], 20_000).then(({ stdout }) => parseSpaceList(stdout));
-  if (live) {
-    listCache = { at: Date.now(), entries };
-    entries.catch(() => {
+    if (live) {
+      listCache = { at: Date.now(), entries };
+      entries.catch(() => {
       if (listCache?.entries === entries) listCache = null;
     });
   }
@@ -346,7 +346,7 @@ export async function cuaSpaceStatus(
   host: CuaHost = cuaHost(),
 ): Promise<CuaSpaceStatus> {
   const space = requireSpace(target);
-  const ownership = cuaSpaceOwnership(space.name, deps.dataDir);
+  let ownership = cuaSpaceOwnership(space.name, deps.dataDir);
   const status: CuaSpaceStatus = {
     backend: "cua-spaces",
     platform: host.platform,
@@ -386,6 +386,16 @@ export async function cuaSpaceStatus(
     return status;
   }
   const entry = listed.entries.find((candidate) => candidate.name === space.name);
+  // [mod] attach-only adoption: the Space the dev created and configured by
+  // localVm.spacesName is adopted on first sight with the existing `{ name }`
+  // receipt (recordCuaSpaceOwnership without addedAt) - no create, no
+  // registry-identity claim, nothing inside the Space touched.
+  if (space.attach && entry && !ownership) {
+    recordCuaSpaceOwnership(space.name, deps.dataDir);
+    ownership = cuaSpaceOwnership(space.name, deps.dataDir);
+    status.managed = ownership !== null;
+    console.warn(`[mod] adopted the user's Cua Space ${space.name}; this app will not create, rename or delete it`);
+  }
   if (ownership?.addedAt) {
     try {
       const registry = await listRegistry(deps, cli);
@@ -402,11 +412,14 @@ export async function cuaSpaceStatus(
     return status;
   }
   if (!entry) {
-    status.create_supported = unusable === null && !creating.has(target.key);
+    // [mod] attach-only: OMB never creates the configured Space.
+    status.create_supported = unusable === null && !creating.has(target.key) && !space.attach;
     status.problem = unusable
       ?? (creating.has(target.key)
         ? `Creating the Cua Space${space.os === "macos" ? " (the first macOS Space downloads about 27 GB)" : ""}`
-        : createFailures.get(target.key) ?? "Create the Cua Space");
+        : space.attach
+          ? "The configured Cua Space does not exist; create it in Cua with this exact name"
+          : createFailures.get(target.key) ?? "Create the Cua Space");
     return status;
   }
   createFailures.delete(target.key);

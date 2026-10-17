@@ -62,7 +62,7 @@ export interface LocalVmTarget {
    * derived name and OS (cua-spaces-computer.ts), and the display name Cua
    * Spaces shows for it. Container fields stay the base identity so leases,
    * seats and stop records keep one shape. */
-  space?: { name: string; os: VmOs; title?: string };
+  space?: { name: string; os: VmOs; title?: string; attach?: boolean };
   label: string;
 }
 

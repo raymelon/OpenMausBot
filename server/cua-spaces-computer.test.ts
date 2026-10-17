@@ -1,9 +1,9 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { perBotLocalVmTarget, poolLocalVmTarget, SHARED_LOCAL_VM_TARGET } from "./container-computer.ts";
+import { perBotLocalVmTarget, poolLocalVmTarget, SHARED_LOCAL_VM_TARGET, type LocalVmTarget } from "./container-computer.ts";
 import { resetPathCacheForTests } from "./env-path.ts";
 import { cuaSpaceOwnership, forgetCuaSpaceOwnership, recordCuaSpaceOwnership } from "./cua-space-ownership.ts";
 import {
@@ -216,6 +216,39 @@ describe("cuaSpaceStatus", () => {
     expect(cua.calls.every((args) => args[0] === "--version" || args[1] === "ls")).toBe(true);
   });
 
+  // [mod] attach-only cases: the user-created Space named in
+  // localVm.spacesName is adopted, never created, never renamed or deleted.
+  it("adopts the configured user Space on first sight with a bare receipt and no create", async () => {
+    const warns = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const cua = fakeCua([version(), listing([{ name: "maus-desktop", state: "running", status: "ready" }])], false);
+      const attached: LocalVmTarget = { ...shared, space: { name: "maus-desktop", os: "linux", attach: true } };
+      expect(await cuaSpaceStatus(attached, cua.deps, MAC)).toMatchObject({ managed: true, ready: true });
+      expect(cuaSpaceOwnership("maus-desktop", cua.deps.dataDir)).toEqual({ name: "maus-desktop" });
+      expect(warns).toHaveBeenCalledWith("[mod] adopted the user's Cua Space maus-desktop; this app will not create, rename or delete it");
+      // Adoption never repeats once the receipt exists, and no create ran.
+      await cuaSpaceStatus(attached, cua.deps, MAC);
+      expect(warns).toHaveBeenCalledTimes(1);
+      expect(cua.calls.some((args) => args[0] === "spaces" && args[1] === "create")).toBe(false);
+    } finally { warns.mockRestore(); }
+  });
+
+  it("refuses to create the configured Space when it is missing", async () => {
+    const cua = fakeCua([version(), listing([])], false);
+    const attached: LocalVmTarget = { ...shared, space: { name: "maus-desktop", os: "linux", attach: true } };
+    const status = await cuaSpaceStatus(attached, cua.deps, MAC);
+    expect(status).toMatchObject({
+      container: "missing", create_supported: false, managed: false,
+      problem: "The configured Cua Space does not exist; create it in Cua with this exact name",
+    });
+    expect(cuaSpaceWakeAction(status)).toBeNull();
+    await expect(cuaSpaceAction("run", attached, cua.deps, MAC)).rejects.toMatchObject({
+      status: 409,
+      message: "The configured Cua Space does not exist; create it in Cua with this exact name",
+    });
+    expect(cua.calls.some((args) => args[0] === "spaces" && args[1] === "create")).toBe(false);
+  });
+
   it("rejects a replacement registry creation identity but preserves ownership across a relabel", async () => {
     const cua = fakeCua([
       version(),
@@ -368,6 +401,25 @@ describe("cuaSpaceAction", () => {
     // [mod] removal refuses before probing, so even a dead daemon cannot matter.
     await expect(cuaSpaceAction("remove", shared, cua.deps, MAC)).rejects.toMatchObject({ status: 409 });
     expect(cua.calls.some((args) => args[1] === "rm")).toBe(false);
+  });
+
+  // [mod] attach-only: no title on the attach target, so cuaSpaceRetitle
+  // never relabels the user's Space and no `spaces add --name` ever runs.
+  it("leaves the attached Space's name alone while it starts and stops", async () => {
+    let state = "stopped";
+    const cua = fakeCua([
+      version(),
+      [["sb", "ls"], () => listing([{ name: "maus-desktop", state, status: state === "running" ? "ready" : state }])[1]],
+      [["spaces", "start"], () => { state = "running"; return { stdout: "{}" }; }],
+      [["spaces", "stop"], () => { state = "stopped"; return { stdout: "{}" }; }],
+    ], false);
+    const attached: LocalVmTarget = { ...shared, space: { name: "maus-desktop", os: "linux", attach: true } };
+    await cuaSpaceRetitle(attached, cua.deps);
+    expect(await cuaSpaceAction("start", attached, cua.deps, MAC)).toMatchObject({ container: "running", ready: true });
+    expect(await cuaSpaceAction("stop", attached, cua.deps, MAC)).toMatchObject({ container: "stopped", resumable: true });
+    expect(cua.calls.some((args) => args[0] === "spaces" && (args[1] === "add" || args[1] === "create"))).toBe(false);
+    expect(cua.calls).toContainEqual(["spaces", "start", "local:maus-desktop", "--json"]);
+    expect(cua.calls).toContainEqual(["spaces", "stop", "local:maus-desktop", "--json"]);
   });
 });
 

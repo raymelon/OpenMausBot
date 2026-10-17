@@ -108,6 +108,9 @@ const localVmConfigSchema = z.object({
   backend: z.enum(["container", "cua-spaces"]).optional(),
   /** Default OS of a Cua Space; a bot's `vmOs` overrides it. */
   spacesOs: z.enum(["linux", "macos"]).optional(),
+  // [mod] attach-only: the user-created Space this app attaches to in shared
+  // mode. It is never created, renamed or deleted here.
+  spacesName: z.string().min(1).regex(/^[a-zA-Z0-9_.-]+$/).optional(),
 });
 /** A named browser session; its id names a durable Electron partition. */
 const browserProfileSchema = z.object({
@@ -525,6 +528,7 @@ export interface AppConfig extends HelperConfig {
     idleTimeoutMinutes?: number;
     backend?: LocalVmBackend;
     spacesOs?: VmOs;
+    spacesName?: string;
   };
   features?: { skillAuthoring?: boolean; skillReview?: boolean; skillReviewSteps?: number; showToolCalls?: boolean; browser?: boolean; sharedComputers?: boolean; claudeUserMcp?: boolean; claudeUserSkills?: boolean; llmThreadTitles?: boolean; autoRecall?: boolean; routinesInConversation?: boolean; skillsLibrary?: boolean; shareLearnedSkills?: "off" | "ask" | "auto"; roomMemoryCapture?: boolean; parallelRoomJobs?: boolean; chiefEscalations?: boolean; acpPlanLines?: boolean; agentsToolBridge?: boolean };
   onboarding?: { completedAt?: string; version?: number; reelSeen?: boolean; hintsSeen?: string[]; firstTurnAt?: string };
@@ -691,6 +695,12 @@ export function localVmBackend(cfg: AppConfig): LocalVmBackend {
 
 export function localVmSpacesOs(cfg: AppConfig): VmOs {
   return cfg.localVm?.spacesOs ?? "linux";
+}
+
+// [mod] attach-only: the user-created Space this app attaches to in shared
+// mode. It is never created, renamed or deleted here.
+export function localVmSpacesName(cfg: AppConfig): string | null {
+  return cfg.localVm?.spacesName ?? null;
 }
 
 export function skillAuthoringEnabled(cfg: AppConfig): boolean {

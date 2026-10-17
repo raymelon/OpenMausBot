@@ -171,6 +171,7 @@ import {
   localVmIdleTimeoutMinutes,
   localVmMaxInstances,
   localVmMode,
+  localVmSpacesName,
   localVmSpacesOs,
   roomTurnTimeoutMinutes,
   mcpCallTimeoutMinutes,
@@ -6788,7 +6789,14 @@ function claimManagedVpsMutation(containerName: string): () => void {
 function cuaSpaceFor(base: LocalVmTarget, os: VmOs, botName?: string): LocalVmTarget {
   const seat = /^pool:(\d+)$/.exec(base.key);
   const label = base.key.startsWith("bot:") && botName ? botName : seat ? `pool ${Number(seat[1]) + 1}` : "shared";
-  return cuaSpaceTarget(base, os, cuaSpaceTitle(label, os));
+  const space = cuaSpaceTarget(base, os, cuaSpaceTitle(label, os));
+  // [mod] attach-only: a configured Space name replaces the derived one in
+  // shared mode. No title - cuaSpaceRetitle no-ops without one (its own
+  // guard, file line 201: `if (!deps.cli || !space.title) return;`), so
+  // nothing ever renames the user's Space.
+  const attached = base.key === SHARED_LOCAL_VM_TARGET.key ? localVmSpacesName(cfg) : null;
+  if (attached) space.space = { name: attached, os, attach: true };
+  return space;
 }
 
 /** The desktop a container identity maps to under the configured backend:
@@ -13378,6 +13386,9 @@ function configStatus() {
       idleTimeoutMinutes: localVmIdleTimeoutMinutes(cfg),
       backend: localVmBackend(cfg),
       spacesOs: localVmSpacesOs(cfg),
+      // [mod] attach-only: the user-created Space this app attaches to in
+      // shared mode. It is never created, renamed or deleted here.
+      ...(localVmSpacesName(cfg) ? { spacesName: localVmSpacesName(cfg) } : {}),
     },
     features: {
       skillAuthoring: skillAuthoringEnabled(cfg),

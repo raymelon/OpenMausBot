@@ -41,12 +41,12 @@ type Inventory = {
   problem: string | null;
   instances: Array<{ botId: string; os?: Os; managed: boolean; ready: boolean; problem: string | null }>;
 };
-type Config = { localVm: { backend: Backend; mode: Mode; spacesOs: Os } };
+type Config = { localVm: { backend: Backend; mode: Mode; spacesOs: Os; spacesName?: string } };
 type FakeSpace = { name: string; state: string; status: string; added_at: string };
 type FakeContainer = { name: string; managed: boolean; targetLabel: string; workspace: string };
 type ApiResponse<T> = { status: number; body: T; cache: string | null };
 
-type FixtureOptions = { backend?: Backend; mode?: Mode; spacesOs?: Os; missingCli?: boolean };
+type FixtureOptions = { backend?: Backend; mode?: Mode; spacesOs?: Os; spacesName?: string; missingCli?: boolean };
 type CommandGate = {
   kind: Command["kind"];
   prefix: string[];
@@ -131,7 +131,8 @@ class CuaApiFixture {
       features: { browser: false, llmThreadTitles: false },
       localVm: {
         backend: options.backend ?? "cua-spaces", mode: options.mode ?? "per-bot",
-        spacesOs: options.spacesOs ?? "linux", maxInstances: 8,
+        spacesOs: options.spacesOs ?? "linux", spacesName: options.spacesName,
+        maxInstances: 8,
       },
       instances: {
         claude: {
@@ -298,7 +299,7 @@ class CuaApiFixture {
     const onExit = (code: number | null) => finish(new Error(`isolated Cua server exited ${String(code)}\n${stderr}`));
     const onError = (error: Error) => finish(error);
     child.stdout?.on("data", onStdout);
-    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
     child.once("exit", onExit);
     child.once("error", onError);
     await listening.promise;
@@ -367,7 +368,7 @@ async function interrupt(f: CuaApiFixture, bot: Bot): Promise<void> {
 }
 
 async function expectTargetChangesRefused(f: CuaApiFixture, bot: Bot): Promise<void> {
-  for (const localVm of [{ backend: "container" }, { spacesOs: "linux" }]) {
+  for (const localVm of [{ backend: "container" }, { spacesOs: "linux" }, { spacesName: "renamed-desktop" }]) {
     const response = await f.api("PATCH", "/api/config", { localVm });
     expect(response.status).toBe(409);
     expect(response.body.error).toMatch(/stop Local VM turns and setup actions/i);
@@ -381,6 +382,38 @@ async function expectTargetChangesRefused(f: CuaApiFixture, bot: Bot): Promise<v
 }
 
 describe("Cua Spaces real server API", () => {
+  // [mod] attach-only: localVm.spacesName names the user-created Space the
+  // shared target attaches to; the app never creates, renames or deletes it.
+  it("round-trips localVm.spacesName and adopts the named shared Space", async () => {
+    const f = await isolated({ mode: "shared" });
+    expect((await f.api("PATCH", "/api/config", { localVm: { spacesName: "maus-desktop" } })).status).toBe(200);
+    expect((await f.api<Config>("GET", "/api/config")).body.localVm).toMatchObject({
+      backend: "cua-spaces", mode: "shared", spacesOs: "linux", spacesName: "maus-desktop",
+    });
+    // Missing Space: a clear attach problem, no create offered anywhere.
+    const missing = await f.api<Status>("GET", "/api/local-computer");
+    expect(missing.status).toBe(200);
+    expect(missing.body).toMatchObject({
+      backend: "cua-spaces", container: "missing", space_name: "maus-desktop",
+      problem: "The configured Cua Space does not exist; create it in Cua with this exact name",
+    });
+    const run = await f.api<ErrorBody>("POST", "/api/local-computer/run", {});
+    expect(run.status).toBe(409);
+    expect(run.body.error).toMatch(/The configured Cua Space does not exist/);
+    expect(f.calls.some(({ args }) => args[0] === "spaces" && (args[1] === "create" || args[1] === "add"))).toBe(false);
+
+    // The dev-created Space (no receipt yet) is adopted on first sight: managed, working start/stop, still no create.
+    f.seedSpace("maus-desktop", false);
+    // The listing cache only lasts 1.5 s (LIST_TTL_MS), so poll with a bigger timeout.
+    await expect.poll(async () => (await f.api<Status>("GET", "/api/local-computer")).body, { timeout: 15_000 }).toMatchObject({
+      managed: true, container: "running", space_name: "maus-desktop",
+    });
+    expect((await f.api("POST", "/api/local-computer/stop", {})).status).toBe(200);
+    expect((await f.api("POST", "/api/local-computer/start", {})).status).toBe(200);
+    expect(f.calls.some(({ args }) => args[0] === "spaces" && (args[1] === "create" || args[1] === "add"))).toBe(false);
+    expect(f.calls).toContainEqual({ kind: "cua", args: ["spaces", "start", "local:maus-desktop", "--json"] });
+  }, 30_000);
+
   it("hands a viewer ticket only to loopback, not an authenticated remote owner", async () => {
     const f = await isolated();
     const bot = await f.bot();

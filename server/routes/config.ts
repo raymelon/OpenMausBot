@@ -20,6 +20,7 @@ import {
   loadConfig,
   localVmBackend,
   localVmMode,
+  localVmSpacesName,
   localVmSpacesOs,
   mergeOpenCodeProviderKeys,
   parseConfigPatch,
@@ -227,9 +228,12 @@ export function createConfigRoutes(deps: ConfigRouteDeps): RouteHandler {
       const changingLocalVmMode = patch.localVm?.mode !== undefined && patch.localVm.mode !== localVmMode(cfg);
       const changingLocalVmBackend = patch.localVm?.backend !== undefined && patch.localVm.backend !== localVmBackend(cfg);
       const changingSpacesOs = patch.localVm?.spacesOs !== undefined && patch.localVm.spacesOs !== localVmSpacesOs(cfg);
+      // [mod] attach-only: changing the user's Space name re-targets the
+      // shared desktop too, so it fences like a mode change.
+      const changingSpacesName = patch.localVm?.spacesName !== undefined && patch.localVm.spacesName !== localVmSpacesName(cfg);
       // All three change which desktop a target key names, so they share the
       // mode-change fence: no turn or setup action may straddle the switch.
-      const changingLocalVmTargets = changingLocalVmMode || changingLocalVmBackend || changingSpacesOs;
+      const changingLocalVmTargets = changingLocalVmMode || changingLocalVmBackend || changingSpacesOs || changingSpacesName;
       if (changingLocalVmTargets) localVmModeChangeBusy.set(true);
       try {
         for (const provider of transitioningProviders) {
