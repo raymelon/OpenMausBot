@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  BOT_DIRECTORY_API_URL,
   fetchBotDirectory,
   matchDirectoryBots,
   parseBotDirectory,
@@ -56,41 +55,19 @@ describe("parseBotDirectory", () => {
 });
 
 describe("fetchBotDirectory", () => {
-  it("fetches, validates, and passes errors through", async () => {
-    const ok = vi.fn(async () => new Response(JSON.stringify({ version: 1, bots: [entry()] })));
-    await expect(fetchBotDirectory(ok as unknown as typeof fetch)).resolves.toHaveLength(1);
-    expect(ok).toHaveBeenCalledWith(BOT_DIRECTORY_API_URL, expect.objectContaining({ redirect: "error" }));
-
-    const down = vi.fn(async () => new Response("nope", { status: 503 }));
-    await expect(fetchBotDirectory(down as unknown as typeof fetch)).rejects.toThrow("HTTP 503");
-  });
-
-  it("rejects an oversized response while reading, not after buffering it whole", async () => {
-    // no content-length header on purpose: the announced-size shortcut must
-    // not be the only guard. The stream never ends on its own — the fetch
-    // has to bail the moment the cap is crossed, or this test times out.
-    const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
-    let sent = 0;
-    let cancelled = false;
-    const endless = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        sent += chunk.byteLength;
-        controller.enqueue(chunk);
-      },
-      cancel() {
-        cancelled = true;
-      },
-    });
-    const big = vi.fn(async () => new Response(endless));
-    await expect(fetchBotDirectory(big as unknown as typeof fetch)).rejects.toThrow("too large");
-    expect(cancelled).toBe(true);
-    // barely past the 1 MB cap — nowhere near what an unbounded read would take
-    expect(sent).toBeLessThan(2_000_000);
-
-    const announced = vi.fn(async () =>
-      new Response("{}", { headers: { "content-length": String(50_000_000) } }),
-    );
-    await expect(fetchBotDirectory(announced as unknown as typeof fetch)).rejects.toThrow("too large");
+  it("returns an empty directory without fetching, logging the [mod] marker once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const fetcher = vi.fn();
+      await expect(fetchBotDirectory(fetcher as unknown as typeof fetch)).resolves.toEqual([]);
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("[mod] bot-directory.ai fetch disabled; returning an empty directory");
+      await fetchBotDirectory(fetcher as unknown as typeof fetch);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
