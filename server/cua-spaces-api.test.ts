@@ -486,7 +486,7 @@ describe("Cua Spaces real server API", () => {
     expect((await f.api("PATCH", `/api/bots/${bot.id}`, { vmOs: null })).status).toBe(200);
   }, 30_000);
 
-  it("addresses removal by OS without deleting the bot's other Space", async () => {
+  it("refuses Space removal by OS without deleting the bot's other Space", async () => {
     const f = await isolated();
     const bot = await f.bot();
     const target = f.target(bot);
@@ -496,31 +496,38 @@ describe("Cua Spaces real server API", () => {
       expect((await f.api("POST", `/api/bots/${bot.id}/local-computer/${action}`, { os })).status).toBe(400);
     }
     const before = f.calls.length;
-    const removed = await f.api<Status>("POST", `/api/bots/${bot.id}/local-computer/remove`, { os: "macos" });
-    expect(removed).toMatchObject({ status: 200, body: { os: "macos", container: "missing" } });
-    expect(f.calls.slice(before)).toContainEqual({ kind: "cua", args: ["sb", "rm", `local:${target.name}-macos`, "--force", "--json"] });
-    expect(f.calls.slice(before)).toContainEqual({ kind: "cua", args: ["spaces", "rm", `local:${target.name}-macos`, "--json"] });
-    expect(cuaSpaceOwnership(`${target.name}-macos`, f.dataDir)).toBeNull();
+    const refused = await f.api("POST", `/api/bots/${bot.id}/local-computer/remove`, { os: "macos" });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatch(/Cua Space removal is disabled by the OpenMausBot mod/i);
+    // [mod] No `sb rm` and no `spaces rm`: neither Space may be touched.
+    expect(f.calls.slice(before)).toEqual([]);
+    expect(cuaSpaceOwnership(`${target.name}-macos`, f.dataDir)).not.toBeNull();
+    expect(f.spaces.has(`${target.name}-macos`)).toBe(true);
     expect((await f.api<Status>("GET", `/api/bots/${bot.id}/local-computer`)).body).toMatchObject({ os: "linux", ready: true });
     const inventory = await f.api<Inventory>("GET", "/api/local-computer/instances");
     expect(inventory).toMatchObject({ status: 200, cache: "private, no-store", body: { backend: "cua-spaces", available: true } });
     expect(inventory.body.instances).toContainEqual(expect.objectContaining({ botId: bot.id, os: "linux", managed: true, ready: true }));
-    expect(inventory.body.instances.some((entry) => entry.os === "macos")).toBe(false);
+    expect(inventory.body.instances.some((entry) => entry.os === "macos")).toBe(true);
     expect(JSON.stringify(inventory.body)).not.toMatch(/ticket|viewer_url|workspace_path|space_name|target_key/);
   }, 30_000);
 
-  it("forgets a deleted Space so Auto cannot silently recreate it", async () => {
+  it("keeps a kept Space and its receipt so the bot reuses it instead of recreating one", async () => {
     const f = await isolated();
     const bot = await f.bot();
     await f.create(bot);
-    expect((await f.api("POST", `/api/bots/${bot.id}/local-computer/remove`, {})).status).toBe(200);
+    // [mod] Removal is refused, so the desktop and its ownership receipt stay.
+    const refused = await f.api("POST", `/api/bots/${bot.id}/local-computer/remove`, {});
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatch(/Cua Space removal is disabled by the OpenMausBot mod/i);
+    expect(cuaSpaceOwnership(f.target(bot).name + "-linux", f.dataDir)).not.toBeNull();
     expect((await f.api("PATCH", `/api/bots/${bot.id}`, { computer: null })).status).toBe(200);
     const before = f.calls.length;
     expect((await f.api("POST", `/api/bots/${bot.id}/messages`, { text: "Work without provisioning a desktop" })).status).toBe(202);
     const dump = await readDumpWhenWritten(f.dump, f.shutdown.signal);
-    expect(dump.mcpConfig?.mcpServers?.computer).toBeUndefined();
+    // The kept Space is reused: nothing is created, nothing is deleted.
+    expect(dump.mcpConfig?.mcpServers?.computer).toEqual(expect.objectContaining({ args: [expect.stringContaining("cua-spaces-mcp.ts"), expect.anything(), `local:${f.target(bot).name}-linux`] }));
     expect(f.calls.slice(before).some(({ args }) => args[0] === "spaces" && args[1] === "create")).toBe(false);
-    expect(f.spaces.size).toBe(0);
+    expect(f.spaces.size).toBe(1);
     await interrupt(f, bot);
   }, 30_000);
 
@@ -529,9 +536,9 @@ describe("Cua Spaces real server API", () => {
     const bot = await f.bot();
     const name = `${f.target(bot).name}-linux`;
     f.seedSpace(name, false);
-    // A no-op removal of the absent shared target invalidates the real
-    // adapter's list cache without a time wait or a process-global test hook.
-    expect((await f.api("POST", "/api/local-computer/remove", {})).status).toBe(200);
+    // The mod refuses even a shared remove of the absent target (409), so
+    // this fails without a process-global test hook or cache invalidation.
+    expect((await f.api("POST", "/api/local-computer/remove", {})).status).toBe(409);
     const status = await f.api<Status>("GET", `/api/bots/${bot.id}/local-computer`);
     expect(status.body).toMatchObject({ container: "running", managed: false, ready: false });
     expect(status.body.problem).toMatch(/did not create/i);
@@ -568,7 +575,7 @@ describe("Cua Spaces real server API", () => {
   it.each([
     { backend: "container" as const, mode: "shared" as const },
     { backend: "cua-spaces" as const, mode: "pool" as const },
-  ])("deletes both owned OS Spaces and the container workspace with $backend/$mode configured", async (options) => {
+  ])("deleting a bot keeps its container, workspace and owned OS Spaces with $backend/$mode configured", async (options) => {
     // Initial bot creation may relabel asynchronously on the Spaces backend.
     // Seed old resources with that backend off, then select the requested
     // backend, so this cleanup test cannot race an unrelated initial relabel.
@@ -585,25 +592,29 @@ describe("Cua Spaces real server API", () => {
     f.containers.set(foreign.name, { name: foreign.name, managed: false, targetLabel: foreign.digest, workspace: foreign.workspace });
     f.seedSpace(`${foreign.name}-linux`, false);
     // Switch after seeding, then refresh the adapter cache through a real
-    // lifecycle command while the shared target is absent.
+    // lifecycle command while the shared target is absent. The mod refuses
+    // the shared remove (409), which touches no cache; nothing planted above
+    // depends on that refresh any more.
     expect((await f.api("PATCH", "/api/config", { localVm: { backend: "cua-spaces" } })).status).toBe(200);
-    expect((await f.api("POST", "/api/local-computer/remove", {})).status).toBe(200);
+    expect((await f.api("POST", "/api/local-computer/remove", {})).status).toBe(409);
     if (options.backend === "container") {
       expect((await f.api("PATCH", "/api/config", { localVm: { backend: "container" } })).status).toBe(200);
     }
     const before = f.calls.length;
     const removed = await f.api("DELETE", `/api/bots/${owned.id}`);
+    // [mod] Bot deletion keeps the desktop and its files: no remove action,
+    // no workspace wipe, ownership receipts intact.
     expect(removed.status, JSON.stringify(removed.body)).toBe(200);
-    expect(existsSync(target.workspace)).toBe(false);
-    expect(f.containers.has(target.name)).toBe(false);
+    expect(existsSync(target.workspace)).toBe(true);
+    expect(readFileSync(join(target.workspace, "saved.txt"), "utf8")).toBe("owned workspace data");
+    expect(f.containers.has(target.name)).toBe(true);
+    // Status probes remain; nothing may remove a container or a Space.
+    expect(f.calls.slice(before).some(({ args }) => args[0] === "rm" || args[1] === "rm")).toBe(false);
     for (const os of ["linux", "macos"] as const) {
       const name = `${target.name}-${os}`;
-      expect(f.spaces.has(name)).toBe(false);
-      expect(cuaSpaceOwnership(name, f.dataDir)).toBeNull();
-      expect(f.calls.slice(before)).toContainEqual({ kind: "cua", args: ["sb", "rm", `local:${name}`, "--force", "--json"] });
-      expect(f.calls.slice(before)).toContainEqual({ kind: "cua", args: ["spaces", "rm", `local:${name}`, "--json"] });
+      expect(f.spaces.has(name)).toBe(true);
+      expect(cuaSpaceOwnership(name, f.dataDir)).not.toBeNull();
     }
-    expect(f.calls.slice(before)).toContainEqual({ kind: "docker", args: ["rm", "-f", target.name] });
     const beforeSkipped = f.calls.length;
     const refusedForeignContainer = await f.api("DELETE", `/api/bots/${unmanaged.id}`);
     expect(refusedForeignContainer.status, JSON.stringify(refusedForeignContainer.body)).toBe(409);

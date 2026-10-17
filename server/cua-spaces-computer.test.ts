@@ -306,31 +306,30 @@ describe("cuaSpaceAction", () => {
 
     cua.rules.push(listing([]));
     await expect(cuaSpaceAction("stop", shared, cua.deps, MAC)).rejects.toMatchObject({ status: 409 });
-    // An owned missing sandbox still needs idempotent registry cleanup.
+    // [mod] removal is refused outright, even for an owned missing sandbox.
     forgetCuaSpaceOwnership(shared.space!.name, cua.deps.dataDir);
-    await expect(cuaSpaceAction("remove", shared, cua.deps, MAC)).resolves.toMatchObject({ container: "missing" });
+    await expect(cuaSpaceAction("remove", shared, cua.deps, MAC)).rejects.toMatchObject({
+      status: 409,
+      message: "Cua Space removal is disabled by the OpenMausBot mod; delete it in Cua if ever needed",
+    });
     expect(cua.calls.some((args) => args[0] === "spaces")).toBe(false);
   });
 
-  it("stops and starts by local ref, and deletes through the daemon without a prompt", async () => {
+  it("stops and starts by local ref, and never deletes", async () => {
     let state = "running";
     const cua = fakeCua([
       version(),
       [["sb", "ls"], () => listing(state === "gone" ? [] : [{ name: "openmausbot-computer-linux", state, status: state === "running" ? "ready" : state }])[1]],
       [["spaces", "stop"], () => { state = "suspended"; return { stdout: "{}" }; }],
       [["spaces", "start"], () => { state = "running"; return { stdout: "{}" }; }],
-      [["sb", "rm"], () => { state = "gone"; return { stdout: "{}" }; }],
-      // A Space the registry never knew: nothing to forget is not a failure.
-      [["spaces", "rm"], { code: 3, stderr: "cua: not found: Space local:openmausbot-computer-linux\n" }],
     ]);
     expect(await cuaSpaceAction("stop", shared, cua.deps, MAC)).toMatchObject({ container: "stopped", resumable: true });
     expect(await cuaSpaceAction("start", shared, cua.deps, MAC)).toMatchObject({ container: "running", ready: true });
-    expect(await cuaSpaceAction("remove", shared, cua.deps, MAC)).toMatchObject({ container: "missing" });
+    // [mod] removal is disabled: no `sb rm` and no `spaces rm` may ever run.
+    await expect(cuaSpaceAction("remove", shared, cua.deps, MAC)).rejects.toMatchObject({ status: 409 });
     expect(cua.calls.filter((args) => args[0] === "spaces" || args[1] === "rm")).toEqual([
       ["spaces", "stop", "local:openmausbot-computer-linux", "--json"],
       ["spaces", "start", "local:openmausbot-computer-linux", "--json"],
-      ["sb", "rm", "local:openmausbot-computer-linux", "--force", "--json"],
-      ["spaces", "rm", "local:openmausbot-computer-linux", "--json"],
     ]);
   });
   it("keeps ownership written before an interrupted create", async () => {
@@ -350,34 +349,25 @@ describe("cuaSpaceAction", () => {
     expect(await cuaSpaceStatus(shared, deps, MAC)).toMatchObject({ managed: true, ready: true });
   });
 
-  it("repairs registry deletion on retry after the sandbox was already removed", async () => {
-    let sandbox = true;
-    let registryAttempts = 0;
-    const cua = fakeCua([
-      version(),
-      [["sb", "ls"], () => listing(sandbox ? [{ name: shared.space!.name, state: "running", status: "ready" }] : [])[1]],
-      [["sb", "rm"], () => {
-        if (!sandbox) return { code: 1, stderr: `cua: not found: sandbox ${shared.space!.name}` };
-        sandbox = false;
-        return { stdout: "{}" };
-      }],
-      [["spaces", "rm"], () => ++registryAttempts === 1 ? { code: 1, stderr: "cua: registry unavailable" } : { stdout: "{}" }],
-      [["spaces", "ls"], { stdout: JSON.stringify({ spaces: [{ id: `local:${shared.space!.name}`, added_at: "created-at" }] }) }],
-    ]);
+  it("refuses removal even for an owned Space whose registry receipt exists", async () => {
+    const cua = fakeCua([version(), [["sb", "ls"], { code: 1, stderr: "cua: daemon: connection refused" }]], false);
     recordCuaSpaceOwnership(shared.space!.name, cua.deps.dataDir, "created-at");
-    await expect(cuaSpaceAction("remove", shared, cua.deps, MAC)).rejects.toMatchObject({ status: 502, message: "registry unavailable" });
+    // [mod] The refusal precedes every probe, so the daemon need not be up.
+    await expect(cuaSpaceAction("remove", shared, cua.deps, MAC)).rejects.toMatchObject({
+      status: 409,
+      message: "Cua Space removal is disabled by the OpenMausBot mod; delete it in Cua if ever needed",
+    });
+    expect(cua.calls.every((args) => args[1] !== "rm")).toBe(true);
     expect(cuaSpaceOwnership(shared.space!.name, cua.deps.dataDir)).not.toBeNull();
-    expect(await cuaSpaceAction("remove", shared, cua.deps, MAC)).toMatchObject({ container: "missing", managed: false });
-    expect(registryAttempts).toBe(2);
-    expect(cuaSpaceOwnership(shared.space!.name, cua.deps.dataDir)).toBeNull();
   });
 
-  it("fails stop and remove loudly when sandbox listing is unavailable, even with no ownership record", async () => {
+  it("fails stop loudly when sandbox listing is unavailable, and removes only by refusal", async () => {
     const cua = fakeCua([version(), [["sb", "ls"], { code: 1, stderr: "cua: daemon: connection refused" }]], false);
-    for (const action of ["stop", "remove"] as const) {
-      await expect(cuaSpaceAction(action, shared, cua.deps, MAC)).rejects.toMatchObject({ status: 502, message: "Cua Spaces is not responding: daemon: connection refused" });
-    }
-    expect(cua.calls.some((args) => args[1] === "rm" || args[1] === "stop")).toBe(false);
+    await expect(cuaSpaceAction("stop", shared, cua.deps, MAC)).rejects.toMatchObject({ status: 502, message: "Cua Spaces is not responding: daemon: connection refused" });
+    expect(cua.calls.some((args) => args[1] === "stop")).toBe(false);
+    // [mod] removal refuses before probing, so even a dead daemon cannot matter.
+    await expect(cuaSpaceAction("remove", shared, cua.deps, MAC)).rejects.toMatchObject({ status: 409 });
+    expect(cua.calls.some((args) => args[1] === "rm")).toBe(false);
   });
 });
 

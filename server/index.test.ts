@@ -10106,7 +10106,7 @@ describe("harness HTTP API", () => {
     }
   });
 
-  it("removes a managed per-bot Local VM and its private files with the bot", async () => {
+  it("keeps a managed per-bot Local VM and its private files when deleting the bot", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
     let workspacePath = "";
     try {
@@ -10128,11 +10128,14 @@ describe("harness HTTP API", () => {
 
       const deleted = await api("DELETE", `/api/bots/${bot.id}`);
 
+      // [mod] Bot deletion keeps the desktop and its files: no remove action
+      // and no workspace wipe.
       expect(deleted).toMatchObject({ status: 200, body: { ok: true } });
-      expect(readFileSync(fakeDockerLog, "utf8").split("\n")).toContain(
+      expect(readFileSync(fakeDockerLog, "utf8").split("\n")).not.toContain(
         `rm -f ${status.body.container_name}`,
       );
-      expect(existsSync(workspacePath)).toBe(false);
+      expect(existsSync(workspacePath)).toBe(true);
+      expect(readFileSync(join(workspacePath, "private-session.txt"), "utf8")).toBe("delete me");
       expect((await api("GET", "/api/bots?messages=0")).body.bots.some(
         (candidate: { id: string }) => candidate.id === bot.id,
       )).toBe(false);

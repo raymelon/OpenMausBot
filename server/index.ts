@@ -4,7 +4,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { rm as removeDirectory } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { ToolResults, TOOL_RESULT_MAX_CHARS } from "./tool-results.ts";
 import { extname, join } from "node:path";
@@ -10009,30 +10008,6 @@ async function deleteBotWithLifecycle(botId: string, revalidate: () => void = ()
         const localVmCleanup: Array<{ target: LocalVmTarget; removeDesktop: boolean }> = [
           { target: containerTarget, removeDesktop: vm.container !== "missing" },
         ];
-        // Only Spaces with this data folder's ownership receipt are ever
-        // deleted, so a bot without one never needs Cua (or its daemon).
-        const ownedSpaceTargets = spaceTargets.filter((target) => target.space && cuaSpaceOwnership(target.space.name));
-        const cua = ownedSpaceTargets.length > 0 ? await cuaSpacesAvailability() : null;
-        if (cua?.installed) {
-          const existing = await existingCuaSpaces(ownedSpaceTargets).catch(() => null);
-          if (!existing) {
-            return deletionResponse(409, {
-              error: "open Cua Spaces so OpenMausBot can remove this bot's Local VM while deleting it",
-            });
-          }
-          for (const target of existing) {
-            const status = await localVmStatus(target);
-            if (status.problem && status.container === "missing") {
-              return deletionResponse(409, { error: status.problem });
-            }
-            if (status.container !== "missing" && status.managed) localVmCleanup.push({ target, removeDesktop: true });
-          }
-          if (localVmCleanup.some(({ target }) => target.space) && (cua.problem || !cua.daemonUp)) {
-            return deletionResponse(409, {
-              error: cua.problem ?? "open Cua Spaces so OpenMausBot can remove this bot's Local VM while deleting it",
-            });
-          }
-        }
 
         const vpsInventory = await vps.listManagedVpsComputers(cfg, managedBoatOwners());
         if (vpsInventory.configured && !vpsInventory.available) {
@@ -10072,13 +10047,7 @@ async function deleteBotWithLifecycle(botId: string, revalidate: () => void = ()
             await vps.removeManagedVpsComputer(cfg, managedBoatOwners(), instance.name, instance.name);
           }
           for (const cleanup of localVmCleanup) {
-            if (cleanup.removeDesktop) await localVmAction("remove", cleanup.target);
-            // Unlike the standalone "Delete VM" action, deleting the bot is
-            // a complete erasure: its now-ownerless desktop files and browser
-            // session must not remain hidden on disk or block the event loop.
-            // A Space keeps its files inside the Space, removed above.
-            if (!cleanup.target.space) await removeDirectory(cleanup.target.workspaceDir, { recursive: true, force: true });
-            if (cleanup.target.space) clearLocalVmSpaceIdleStop(cleanup.target.key);
+            // [mod] nothing may delete a Local VM: keep the desktop and its files on disk.
             localVmSeen.delete(cleanup.target.key);
             localVmIdles.get(cleanup.target.key)?.cancel();
             localVmIdles.delete(cleanup.target.key);

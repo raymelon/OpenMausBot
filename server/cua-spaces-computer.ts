@@ -27,7 +27,7 @@ import {
   type LocalVmTarget,
 } from "./container-computer.ts";
 import { augmentedPath, resolveCliSpawn } from "./env-path.ts";
-import { cuaSpaceOwnership, forgetCuaSpaceOwnership, recordCuaSpaceOwnership } from "./cua-space-ownership.ts";
+import { cuaSpaceOwnership, recordCuaSpaceOwnership } from "./cua-space-ownership.ts";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
 import type { VmOs } from "../shared/wire.ts";
 
@@ -451,6 +451,11 @@ export async function cuaSpaceAction(
   host: CuaHost = cuaHost(),
 ): Promise<CuaSpaceStatus> {
   const space = requireSpace(target);
+  // [mod] nothing may delete a Cua Space. Refused before any probe.
+  if (action === "remove") {
+    console.warn(`[mod] Cua Space removal disabled; refusing to delete Space ${space.name}`);
+    throw conflict("Cua Space removal is disabled by the OpenMausBot mod; delete it in Cua if ever needed");
+  }
   forgetCaches(target);
   const before = await cuaSpaceStatus(target, deps, host);
   if (!deps.cli) throw conflict(before.problem ?? "Install Cua Spaces first");
@@ -489,15 +494,6 @@ export async function cuaSpaceAction(
       creating.delete(target.key);
       forgetCaches(target);
     }
-  } else if (action === "remove") {
-    if (!before.managed) return before;
-    // `cua spaces delete` (0.2.0) removes the sandbox behind the daemon's
-    // back: the daemon keeps routing that name to the dead Space, so every
-    // later Space of the same name fails. Delete through the daemon, then
-    // forget the Spaces registration it leaves behind.
-    await removeStep(deps, cli, ["sb", "rm", ref, "--force", "--json"], target);
-    await removeStep(deps, cli, ["spaces", "rm", ref, "--json"], target);
-    forgetCuaSpaceOwnership(space.name, deps.dataDir);
   } else if (action === "start") {
     if (!before.resumable) throw conflict(before.problem ?? "The Cua Space is not stopped");
     await lifecycle(deps, cli, ["spaces", "start", ref, "--json"], target);
@@ -506,16 +502,6 @@ export async function cuaSpaceAction(
     await lifecycle(deps, cli, ["spaces", "stop", ref, "--json"], target);
   }
   return cuaSpaceStatus(target, deps, host);
-}
-
-/** Sandbox deletion and registry deletion are separately idempotent. Keep
- * the receipt until both succeed so a registry failure can be repaired. */
-async function removeStep(deps: CuaDeps, cli: string, args: string[], target: LocalVmTarget): Promise<void> {
-  try {
-    await lifecycle(deps, cli, args, target);
-  } catch (error) {
-    if (!explicitNotFound(cuaFailure(error))) throw error;
-  }
 }
 
 function explicitNotFound(message: string): boolean {
