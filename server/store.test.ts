@@ -529,6 +529,17 @@ describe("Store", () => {
     expect(bot.modelSelection).toEqual(selection());
   });
 
+  // [mod] mod patch 4: connected apps (composio) must default off for freshly created bots.
+  it("createBot defaults connected apps (composio) off", () => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+
+    // The field must be present (not merely count as falsy when absent).
+    expect("composio" in bot).toBe(true);
+    expect(bot.composio).toBe(false);
+    expect(new Store(selection).bot(bot.id)).toHaveProperty("composio", false);
+  });
+
   it("clears provider-owned voice ids as one durable mutation", () => {
     const store = new Store(selection);
     const first = store.createBot();
@@ -865,8 +876,10 @@ describe("Store", () => {
     });
     const reloaded = new Store(selection);
     expect(reloaded.bot(bot.id)?.connectorTools).toEqual(store.bot(bot.id)?.connectorTools);
+    // [mod] patch 4: this bot was also made by createBot, which now defaults composio off;
+    // patching the other bot must still not have dirtied this record's connectorTools.
     expect(reloaded.bot(legacy.id)?.connectorTools).toBeUndefined();
-    expect(reloaded.bot(legacy.id)?.composio).toBeUndefined();
+    expect(reloaded.bot(legacy.id)?.composio).toBe(false);
   });
 
   it("rejects malformed connector tool grants at the store boundary", () => {

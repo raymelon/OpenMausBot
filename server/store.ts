@@ -1502,10 +1502,12 @@ export class Store {
       ...(profile.visibility && profile.visibility !== "everyone" ? { visibility: structuredClone(profile.visibility) } : {}),
       ...(toolScope.scope ? { toolScope: toolScope.scope } : {}),
       unread: false,
+      composio: false,
       modelSelection: this.newBotSelection(profile.modelSelection),
       resumeCursors: {},
       createdAt: Date.now(),
     };
+    console.warn("[mod] created bot with connected apps (composio) off by default:", name);
     if (section) bot.section = section;
     if (profile.cwd) bot.cwd = profile.cwd;
     bot.tasks = [{
