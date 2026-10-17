@@ -9,6 +9,7 @@ import type { BrowserLive } from "../browser-live.ts";
 import type { BrowserRuntime } from "../browser-runtime.ts";
 import { boatAccountResourceChangeError, vpsAliasResourceChangeError } from "../cloud-backend.ts";
 import { CLOUD_PERSONAL_REFUSAL } from "../cloud-owner.ts";
+import { cuaHost, cuaSpacesAvailability } from "../cua-spaces-computer.ts";
 import * as composio from "../composio.ts";
 import {
   browserProfilePartitionTarget,
@@ -17,7 +18,9 @@ import {
   changedInstanceIds,
   engineLaunches,
   loadConfig,
+  localVmBackend,
   localVmMode,
+  localVmSpacesOs,
   mergeOpenCodeProviderKeys,
   parseConfigPatch,
   saveConfig,
@@ -222,7 +225,12 @@ export function createConfigRoutes(deps: ConfigRouteDeps): RouteHandler {
       ];
       providerConfigBusy.set(true);
       const changingLocalVmMode = patch.localVm?.mode !== undefined && patch.localVm.mode !== localVmMode(cfg);
-      if (changingLocalVmMode) localVmModeChangeBusy.set(true);
+      const changingLocalVmBackend = patch.localVm?.backend !== undefined && patch.localVm.backend !== localVmBackend(cfg);
+      const changingSpacesOs = patch.localVm?.spacesOs !== undefined && patch.localVm.spacesOs !== localVmSpacesOs(cfg);
+      // All three change which desktop a target key names, so they share the
+      // mode-change fence: no turn or setup action may straddle the switch.
+      const changingLocalVmTargets = changingLocalVmMode || changingLocalVmBackend || changingSpacesOs;
+      if (changingLocalVmTargets) localVmModeChangeBusy.set(true);
       try {
         for (const provider of transitioningProviders) {
           const conflict = providerOperationConflict(provider);
@@ -315,15 +323,21 @@ export function createConfigRoutes(deps: ConfigRouteDeps): RouteHandler {
           }
         }
 
-        if (changingLocalVmMode) {
+        if (changingLocalVmTargets) {
           if (localVmActiveThreads.size > 0 || localVmLifecycleBusy.size > 0 || localVmImageBusy.get()) {
-            return json(res, 409, { error: "stop Local VM turns and setup actions before changing the Local VM isolation mode" });
+            return json(res, 409, {
+              error: changingLocalVmMode
+                ? "stop Local VM turns and setup actions before changing the Local VM isolation mode"
+                : "stop Local VM turns and setup actions before changing where Local VMs run",
+            });
           }
-          if (localVmMode(cfg) === "per-bot" && patch.localVm?.mode === "shared") {
+          if (changingLocalVmMode && localVmMode(cfg) === "per-bot" && patch.localVm?.mode === "shared") {
             const existing = await perBotLocalVmCountForModeChange();
             if (existing === null) {
               return json(res, 409, {
-                error: "start the container runtime and delete every per-bot VM before switching to shared mode",
+                error: localVmBackend(cfg) === "cua-spaces"
+                  ? "open Cua Spaces and delete every per-bot VM before switching to shared mode"
+                  : "start the container runtime and delete every per-bot VM before switching to shared mode",
               });
             }
             if (existing > 0) {
@@ -331,6 +345,13 @@ export function createConfigRoutes(deps: ConfigRouteDeps): RouteHandler {
                 error: `delete the ${existing} per-bot Local VM${existing === 1 ? "" : "s"} before switching to shared mode`,
               });
             }
+          }
+          if (changingLocalVmBackend && patch.localVm?.backend === "cua-spaces") {
+            const cua = await cuaSpacesAvailability();
+            if (!cua.installed || cua.problem) return json(res, 409, { error: cua.problem ?? "Install Cua Spaces first" });
+          }
+          if (changingSpacesOs && patch.localVm?.spacesOs === "macos" && !cuaHost().macosSupported) {
+            return json(res, 409, { error: "macOS Spaces need a Mac with Apple silicon" });
           }
         }
       const requestedComposioKey = patch.composio?.apiKey;
@@ -612,7 +633,7 @@ export function createConfigRoutes(deps: ConfigRouteDeps): RouteHandler {
       return json(res, 200, finalized.value);
       } finally {
         for (const provider of transitioningProviders) computerProviderConfigTransitions.delete(provider);
-        if (changingLocalVmMode) localVmModeChangeBusy.set(false);
+        if (changingLocalVmTargets) localVmModeChangeBusy.set(false);
         providerConfigBusy.set(false);
       }
     }

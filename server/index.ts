@@ -107,7 +107,7 @@ import { createDataRoutes } from "./data/routes.ts";
 import { DataSheetRegistry } from "./data/sheet.ts";
 import { DataFailure } from "./data/types.ts";
 import { TeamComputers, teamComputerOwner, type TeamComputerRecord } from "./team-computers.ts";
-import { isEffortLevel, type CardAnswerer, type ResolvedSender, type SignInRequestCardData, type SteerQueueReason, type WireBot, type WireGroup, type WireTask } from "../shared/wire.ts";
+import { isEffortLevel, type CardAnswerer, type ResolvedSender, type SignInRequestCardData, type SteerQueueReason, type VmOs, type WireBot, type WireGroup, type WireTask } from "../shared/wire.ts";
 import { isPersistentQuestionCard, shouldSettleRequestCard } from "../shared/ask-question.ts";
 import { parseToolScope } from "../shared/tool-scope.ts";
 import type { TeamComputersPayload } from "../shared/team-computer.ts";
@@ -130,22 +130,36 @@ import type { CaptureTurn, RoomLine } from "./memory-capture.ts";
 import { appendAboutMe, commitLearned, planLearned } from "./profile-learned.ts";
 import { canAccessTeam, canReachPeer, coordinatorSupervises, livePeerRoster, livePeerRosterBlock, peerAllowed, peerName, peerRosterSystemPrompt, peerStatus, peerStatusWords, reachablePeers, resolveTeammate, roomPeerRosterSystemPrompt, roomRosterLine, PEER_ACCESS_HELP } from "./peer-roster.ts";
 import {
-  containerComputerAction,
-  containerComputerFrame,
-  containerComputerMcp,
   containerComputerStatus,
-  containerExec,
   containerRuntimeStatus,
-  localVmWakeAction,
   localVmWorkspaceExists,
   perBotLocalVmTarget,
   poolLocalVmTarget,
   SHARED_LOCAL_VM_TARGET,
-  setupCommands,
   VM_WORKSPACE_GUEST,
   type LocalVmTarget,
-  type Runtime,
 } from "./container-computer.ts";
+import {
+  cuaSpaceRetitle,
+  cuaSpacesAvailability,
+  cuaSpaceTarget,
+  cuaSpaceTitle,
+  cuaSpaceViewerLink,
+  existingCuaSpaces,
+  stageCuaSpaceFile,
+} from "./cua-spaces-computer.ts";
+import { cuaSpaceOwnership } from "./cua-space-ownership.ts";
+import {
+  localVmAction,
+  localVmAutoAttachable,
+  localVmExec,
+  localVmFrame,
+  localVmMcp,
+  localVmSetupCommands,
+  localVmStatus,
+  localVmWake,
+  type LocalVmStatus,
+} from "./local-vm-backend.ts";
 import { attachForTurn, saveBotAttachment } from "./bot-attachment.ts";
 import {
   cacheUntilConfigChanges,
@@ -154,9 +168,11 @@ import {
   loadConfig,
   changedInstanceIds,
   engineLaunches,
+  localVmBackend,
   localVmIdleTimeoutMinutes,
   localVmMaxInstances,
   localVmMode,
+  localVmSpacesOs,
   roomTurnTimeoutMinutes,
   mcpCallTimeoutMinutes,
   cacheKeepWarmSettings,
@@ -420,11 +436,14 @@ import { readCuaConnection, readCuaUnavailableReason, gatedLocalComputer } from 
 import {
   discoverExistingPerBotLocalVms,
   discoverExistingPoolLocalVms,
+  createLocalVmIdleTimer,
+  restoreLocalVmIdleTargets,
   localVmInventoryEntry,
   shouldArmLocalVmIdle,
+  type ExistingPerBotLocalVm,
 } from "./local-vm-inventory.ts";
-import { localVmStopReason, recordLocalVmIdleStop } from "./local-vm-stop-reason.ts";
-import { LocalVmIdleTimer } from "./local-vm-idle.ts";
+import { clearLocalVmSpaceIdleStop, localVmStopReason } from "./local-vm-stop-reason.ts";
+import type { LocalVmIdleTimer } from "./local-vm-idle.ts";
 import { LocalVmLease, LocalVmLeasePool } from "./local-vm-lease.ts";
 import { LocalVmSeatPool, type LocalVmSeatHolder } from "./local-vm-seat-pool.ts";
 import { createLoopGuard, loopGuardSettings } from "./host/loop-guard.ts";
@@ -494,7 +513,6 @@ import {
 } from "./presets.ts";
 import { OrgLibrary } from "./org-library.ts";
 import { shouldMountLocalComputer } from "./local-routing.ts";
-import { autoLocalVmAttachable, type ContainerComputerStatus } from "./container-computer.ts";
 import { keepTransient, lazyClaimRetryText, settledWithin, startAutoVmClaim, withinBudget, type AutoVmClaimSlot, type AutoVmClaimTable } from "./auto-vm-claims.ts";
 import { CONTROL_ACT_WITHIN_MS, CONTROL_BUSY, CONTROL_HANDED_BACK, CONTROL_WAIT_MS, CONTROL_WAITED, controlRefusal, type ControlState } from "./control-client.ts";
 import { computerFreeAfterText, computerParkedText, computerPersonAwayText, computerStoppedWaitingText, computerWaitingText, type ComputerHolder } from "./computer-wait.ts";
@@ -617,6 +635,7 @@ import { createComputerRoutes } from "./routes/computers.ts";
 import { createStatusRoutes } from "./routes/status.ts";
 import { findAntigravityLeftovers, removeAntigravityLeftovers } from "./drivers/antigravity-temp.ts";
 import { createLiveRoutes } from "./routes/live.ts";
+import { createCuaSpacesRoutes } from "./routes/cua-spaces.ts";
 import { createNotificationRoutes } from "./routes/notifications.ts";
 import { createUsageRoutes } from "./routes/usage.ts";
 import { createBotMessageRoutes } from "./routes/bot-messages.ts";
@@ -3278,6 +3297,7 @@ function previewSystemPrompt(bot: BotRecord) {
     kind: previewComputer === "vm" ? "vm" : previewComputer === "cloud"
       ? bot.cloudBackend === "vps" ? "vps" : "box" : previewComputer === "local" ? "local" : null,
     vmPrivate: localVmMode(cfg) === "per-bot",
+    vmSpaceOs: localVmTargetForStatus(bot.id).space?.os ?? null,
   });
   const peers = reachablePeers(store.bots, bot);
   const coordination = bot.chiefOfStaff
@@ -5045,6 +5065,11 @@ const groupWithThread = (group: GroupRecord) => {
   };
 };
 
+/** The name each bot's per-bot Spaces are labelled with. Any path that
+ * renames a bot (Settings, a profile proposal, the Chief) emits a bot change;
+ * only an actual new name reaches Cua. Startup relabels the existing Spaces. */
+const cuaSpaceLabels = new Map(store.bots.map((bot) => [bot.id, bot.name] as const));
+
 // A bot or room frame carries its open thread's newest page only when that thread changed since its last frame; clients swap transcripts on exactly those.
 const sentThreads = new Map<string, string>();
 for (const record of [...store.bots, ...store.groups]) sentThreads.set(record.id, record.threadId);
@@ -5085,6 +5110,8 @@ store.onChange((change) => {
     case "bot": {
       const bot = store.bot(change.botId);
       if (bot) broadcast({ kind: "bot", bot: { ...wireBot(bot), ...pageIfThreadChanged(bot.id, bot.threadId) } });
+      if (bot) relabelBotSpaces(bot);
+      // A new audience narrows the rooms this bot is in, for good.
       if (bot) for (const group of store.groups.filter((candidate) => candidate.memberIds.includes(bot.id))) settleRoomFloor(group);
       break;
     }
@@ -6176,8 +6203,9 @@ const COMPUTER_CALL_WAIT_MS = Math.min(CONTROL_WAIT_MS, Math.max(500, Number(pro
 const COMPUTER_CALL_ACT_WITHIN_MS = Math.min(CONTROL_ACT_WITHIN_MS, Math.max(100, Number(process.env.OMB_COMPUTER_CALL_ACT_WITHIN_MS) || CONTROL_ACT_WITHIN_MS));
 const COMPUTER_CALL_POLL_MS = 250;
 const localVmSeen = new Set<string>();
-function noteLocalVmSeen(target: LocalVmTarget, status: ContainerComputerStatus | null | undefined): void {
-  if (status && autoLocalVmAttachable(status)) localVmSeen.add(target.key);
+function noteLocalVmSeen(target: LocalVmTarget, status: LocalVmStatus | null | undefined): void {
+  if (status && localVmAutoAttachable(status) &&
+      (status.backend !== "cua-spaces" || (status.managed && status.container !== "missing"))) localVmSeen.add(target.key);
 }
 let localVmImageBusy = false;
 let localVmProvisionBusy = false;
@@ -6203,6 +6231,8 @@ type RemoteComputerProvider = "box" | "vps";
 const computerProviderConfigTransitions = new Set<RemoteComputerProvider>();
 const localVmIdleMs = () => localVmIdleTimeoutMinutes(cfg) * 60_000;
 const LOCAL_VM_DESKTOP_WAIT_MS = 90_000;
+/** A stopped macOS Cua Space boots a full Lume VM before cua-spacesd answers. */
+const LOCAL_VM_MACOS_BOOT_WAIT_MS = 5 * 60_000;
 const localVmIdles = new Map<string, LocalVmIdleTimer>();
 
 function inheritedTeamComputer(bot: Pick<BotRecord, "section" | "computer" | "cloudBackend">): TeamComputerRecord | undefined {
@@ -6589,8 +6619,8 @@ async function computerPreviewSurface(bot: BotRecord, threadId?: string) {
   }
   const target = localVmTargetForStatus(bot.id, threadId);
   if (!CLOUD_HOME && instance?.adapter.capabilities.computerMcp && localVmSeen.has(target.key)) {
-    const vm = await containerComputerStatus(undefined, undefined, target).catch(() => null);
-    if (vm && autoLocalVmAttachable(vm)) return "vm";
+    const vm = await localVmStatus(target).catch(() => null);
+    if (vm && localVmAutoAttachable(vm)) return "vm";
   }
   if (!CLOUD_HOME && shouldMountLocalComputer({ requested: undefined, hostPlatform: process.platform,
     providerSupportsLocal: instance?.adapter.capabilities.localComputerMcp === true }) && readCuaConnection()) return "local";
@@ -6635,9 +6665,9 @@ async function selectableComputers(bot: BotRecord) {
         }
       } else if (surface === "vm" && caps?.computerMcp) {
         const target = localVmTargetForStatus(bot.id);
-        const status = await containerComputerStatus(undefined, undefined, target);
+        const status = await localVmStatus(target);
         ready = status.ready;
-        canCreate = !ready && autoLocalVmAttachable(status);
+        canCreate = !ready && localVmAutoAttachable(status);
         if (ready || canCreate) noteLocalVmSeen(target, status);
         reason = status.problem ?? reason;
       } else if (surface === "local") {
@@ -6754,17 +6784,42 @@ function claimManagedVpsMutation(containerName: string): () => void {
   return claimBotComputerLifecycle(owner.id);
 }
 
+/** The Cua Space for a container identity, labelled for Cua Spaces with the
+ * bot's name (per-bot), or as the shared desktop or a pool seat. */
+function cuaSpaceFor(base: LocalVmTarget, os: VmOs, botName?: string): LocalVmTarget {
+  const seat = /^pool:(\d+)$/.exec(base.key);
+  const label = base.key.startsWith("bot:") && botName ? botName : seat ? `pool ${Number(seat[1]) + 1}` : "shared";
+  return cuaSpaceTarget(base, os, cuaSpaceTitle(label, os));
+}
+
+/** The desktop a container identity maps to under the configured backend:
+ * itself, or the Cua Space for the bot's OS. Pool seats are shared by every
+ * bot, so they always use the default OS. */
+function localVmBackendTarget(base: LocalVmTarget, botId?: string): LocalVmTarget {
+  if (localVmBackend(cfg) !== "cua-spaces") return base;
+  const bot = botId ? store.bot(botId) : undefined;
+  return cuaSpaceFor(base, bot?.vmOs ?? localVmSpacesOs(cfg), bot?.name);
+}
+
+function sharedLocalVmTarget(): LocalVmTarget {
+  return localVmBackendTarget(SHARED_LOCAL_VM_TARGET);
+}
+
+function poolSeatTarget(seat: number): LocalVmTarget {
+  return localVmBackendTarget(poolLocalVmTarget(seat));
+}
+
 function localVmTargetForBot(botId: string): LocalVmTarget {
-  return localVmMode(cfg) === "per-bot" ? perBotLocalVmTarget(botId) : SHARED_LOCAL_VM_TARGET;
+  return localVmBackendTarget(localVmMode(cfg) === "per-bot" ? perBotLocalVmTarget(botId) : SHARED_LOCAL_VM_TARGET, botId);
 }
 
 function localVmPoolSeatHolder(seat: number): LocalVmSeatHolder | null {
-  return localVmLeases.forTarget(poolLocalVmTarget(seat).key).current(localVmOwnerBusy);
+  return localVmLeases.forTarget(poolSeatTarget(seat).key).current(localVmOwnerBusy);
 }
 
 function localVmTargetForThread(botId: string, threadId: string): LocalVmTarget {
   if (localVmMode(cfg) !== "pool") return localVmTargetForBot(botId);
-  return poolLocalVmTarget(localVmSeatPool.assign(threadId, localVmPoolSeatHolder));
+  return poolSeatTarget(localVmSeatPool.assign(threadId, localVmPoolSeatHolder));
 }
 
 /** Records no affinity: a status probe must not steer a later turn's seat. */
@@ -6773,7 +6828,7 @@ function localVmTargetForStatus(botId: string, threadId?: string): LocalVmTarget
   // Prefer the live target: an in-flight turn keeps its seat after its affinity TTL decays.
   const activeTarget = threadId ? localVmThreadTargets.get(threadId) : undefined;
   if (activeTarget) return activeTarget;
-  return poolLocalVmTarget((threadId ? localVmSeatPool.affinitySeat(threadId) : null) ?? 0);
+  return poolSeatTarget((threadId ? localVmSeatPool.affinitySeat(threadId) : null) ?? 0);
 }
 
 function localVmLeaseFor(target: LocalVmTarget): LocalVmLease {
@@ -6783,22 +6838,16 @@ function localVmLeaseFor(target: LocalVmTarget): LocalVmLease {
 function localVmIdleFor(target: LocalVmTarget): LocalVmIdleTimer {
   let idle = localVmIdles.get(target.key);
   if (idle) return idle;
-  idle = new LocalVmIdleTimer(
-    localVmIdleMs(),
-    () => localVmImageBusy || localVmLifecycleBusy.has(target.key) || localVmActiveThreads.has(target.key),
-    async () => {
+  idle = createLocalVmIdleTimer(target, {
+    idleMs: localVmIdleMs(),
+    busy: () => localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(target.key) || localVmActiveThreads.has(target.key),
+    claim: () => {
       localVmLifecycleBusy.add(target.key);
-      try {
-        const status = await containerComputerStatus(undefined, undefined, target);
-        if (status.container === "running" && status.managed) {
-          const stopped = await containerComputerAction("stop", undefined, undefined, target);
-          recordLocalVmIdleStop(target.key, stopped.stopped_at);
-        }
-      } finally {
-        localVmLifecycleBusy.delete(target.key);
-      }
+      return () => { localVmLifecycleBusy.delete(target.key); };
     },
-  );
+    status: () => localVmStatus(target),
+    stop: () => localVmAction("stop", target),
+  });
   localVmIdles.set(target.key, idle);
   return idle;
 }
@@ -6809,7 +6858,7 @@ function releaseLocalVmThread(threadId: string): void {
   if (!target) return;
   // Renew affinity at settlement, with the seat the turn ran on, so it leaves the full TTL after it ends.
   if (localVmMode(cfg) === "pool") {
-    const pooled = /^pool:(\d+)$/.exec(target.key);
+    const pooled = /^pool:(\d+)(?::|$)/.exec(target.key);
     if (pooled) localVmSeatPool.renew(threadId, Number(pooled[1]));
     else localVmSeatPool.touch(threadId);
   }
@@ -6818,7 +6867,74 @@ function releaseLocalVmThread(threadId: string): void {
   localVmThreadTargets.delete(threadId);
 }
 
+/** Every Space the Cua backend could own under the current mode: the shared
+ * Space of each OS, each bot's Space of each OS, or each pool seat's. */
+function cuaSpaceCandidates(): Array<{ bot?: BotRecord; target: LocalVmTarget }> {
+  const oses = ["linux", "macos"] as const;
+  const mode = localVmMode(cfg);
+  if (mode === "pool") return Array.from({ length: localVmMaxInstances(cfg) }, (_, seat) => ({ target: poolSeatTarget(seat) }));
+  if (mode !== "per-bot") return oses.map((os) => ({ target: cuaSpaceFor(SHARED_LOCAL_VM_TARGET, os) }));
+  return perBotCuaSpaceCandidates();
+}
+
+/** Per-bot Spaces regardless of mode, as the inventory lists per-bot
+ * containers regardless of mode: an old desktop stays visible and deletable. */
+function perBotCuaSpaceCandidates(): Array<{ bot: BotRecord; target: LocalVmTarget }> {
+  return store.bots.flatMap((bot) => (["linux", "macos"] as const).map((os) => ({
+    bot,
+    target: cuaSpaceFor(perBotLocalVmTarget(bot.id), os, bot.name),
+  })));
+}
+
+async function retitleIdleCuaSpace(target: LocalVmTarget): Promise<void> {
+  if (localVmLifecycleBusy.has(target.key)) return;
+  localVmLifecycleBusy.add(target.key);
+  try {
+    const status = await localVmStatus(target);
+    if (status.managed && status.container !== "missing") await cuaSpaceRetitle(target);
+  } finally {
+    localVmLifecycleBusy.delete(target.key);
+  }
+}
+
+function relabelBotSpaces(bot: BotRecord): void {
+  if (cuaSpaceLabels.get(bot.id) === bot.name) return;
+  cuaSpaceLabels.set(bot.id, bot.name);
+  if (localVmBackend(cfg) !== "cua-spaces") return;
+  const targets = (["linux", "macos"] as const).map((os) => cuaSpaceFor(perBotLocalVmTarget(bot.id), os, bot.name));
+  void existingCuaSpaces(targets)
+    .then((existing) => Promise.all(existing.map((target) => retitleIdleCuaSpace(target))))
+    .catch((error) => console.warn(`[cua-spaces] could not relabel ${bot.name}'s Spaces:`, error instanceof Error ? error.message : error));
+}
+
+// A running Space may have survived an app/server restart. Start its idle
+// backstop even if nobody opens Settings or begins a turn this session.
 void (async () => {
+  if (localVmBackend(cfg) !== "cua-spaces" &&
+      !perBotCuaSpaceCandidates().some(({ target }) => target.space && cuaSpaceOwnership(target.space.name))) return;
+  const cua = await cuaSpacesAvailability();
+  if (cua.installed) {
+    // A backend/mode switch does not erase a bot's old Spaces. Keep their
+    // idle backstop alive alongside the currently selected desktops.
+    const candidates = [...perBotCuaSpaceCandidates(), ...(localVmBackend(cfg) === "cua-spaces" ? cuaSpaceCandidates() : [])];
+    const targets = [...new Map(candidates.map(({ target }) => [target.key, target])).values()];
+    const existing = await existingCuaSpaces(targets).catch(() => []);
+    await restoreLocalVmIdleTargets(existing, {
+      status: localVmStatus,
+      seen: noteLocalVmSeen,
+      idle: localVmIdleFor,
+      restored: (target, status) => {
+        if (status?.managed) void retitleIdleCuaSpace(target).catch(() => {});
+      },
+    });
+  }
+})().catch(() => {
+  // A later inventory read can report a Space that cannot be inspected yet.
+});
+
+// Container discovery stays independent of the optional Cua CLI.
+void (async () => {
+  if (localVmBackend(cfg) === "cua-spaces") return;
   if (localVmMode(cfg) === "pool") {
     const seats = localVmMaxInstances(cfg);
     for (let seat = 0; seat < seats; seat += 1) {
@@ -6829,7 +6945,7 @@ void (async () => {
     if (!runtime?.runtime || !runtime.daemonUp) return;
     const existing = await discoverExistingPoolLocalVms(seats, runtime.runtime).catch(() => []);
     const statuses = await Promise.all(existing.map((target) =>
-      containerComputerStatus(undefined, undefined, target).catch(() => null),
+      localVmStatus(target).catch(() => null),
     ));
     existing.forEach((target, index) => {
       noteLocalVmSeen(target, statuses[index]);
@@ -6838,7 +6954,7 @@ void (async () => {
     return;
   }
   if (localVmMode(cfg) !== "per-bot") {
-    const status = await containerComputerStatus(undefined, undefined, SHARED_LOCAL_VM_TARGET).catch(() => null);
+    const status = await localVmStatus(SHARED_LOCAL_VM_TARGET).catch(() => null);
     noteLocalVmSeen(SHARED_LOCAL_VM_TARGET, status);
     if (shouldArmLocalVmIdle(status)) localVmIdleFor(SHARED_LOCAL_VM_TARGET).touch();
     return;
@@ -6851,7 +6967,7 @@ void (async () => {
   if (!runtime?.runtime || !runtime.daemonUp) return;
   const existing = await discoverExistingPerBotLocalVms(store.bots, runtime.runtime).catch(() => []);
   const statuses = await Promise.all(existing.map(({ target }) =>
-    containerComputerStatus(undefined, undefined, target).catch(() => null),
+    localVmStatus(target).catch(() => null),
   ));
   existing.forEach(({ target }, index) => {
     noteLocalVmSeen(target, statuses[index]);
@@ -6860,19 +6976,36 @@ void (async () => {
 })().catch(() => {});
 
 async function localVmInventoryPayload() {
-  const runtime = await containerRuntimeStatus();
-  if (!runtime.runtime || !runtime.daemonUp) {
-    return {
-      instances: [],
-      maxInstances: localVmMaxInstances(cfg),
-      available: false,
-      problem: runtime.runtime ? `Start ${runtime.runtime} first` : "Install a supported container runtime first",
-    };
+  const backend = localVmBackend(cfg);
+  let existing: ExistingPerBotLocalVm[];
+  if (backend === "cua-spaces") {
+    const candidates = perBotCuaSpaceCandidates();
+    try {
+      const present = new Set(await existingCuaSpaces(candidates.map(({ target }) => target)));
+      existing = candidates.filter(({ target }) => present.has(target));
+    } catch (error) {
+      return {
+        backend,
+        instances: [],
+        maxInstances: localVmMaxInstances(cfg),
+        available: false,
+        problem: error instanceof Error ? error.message : String(error),
+      };
+    }
+  } else {
+    const runtime = await containerRuntimeStatus();
+    if (!runtime.runtime || !runtime.daemonUp) {
+      return {
+        backend,
+        instances: [],
+        maxInstances: localVmMaxInstances(cfg),
+        available: false,
+        problem: runtime.runtime ? `Start ${runtime.runtime} first` : "Install a supported container runtime first",
+      };
+    }
+    existing = await discoverExistingPerBotLocalVms(store.bots, runtime.runtime);
   }
-  const existing = await discoverExistingPerBotLocalVms(store.bots, runtime.runtime);
-  const statuses = await Promise.all(existing.map(({ target }) =>
-    containerComputerStatus(undefined, undefined, target),
-  ));
+  const statuses = await Promise.all(existing.map(({ target }) => localVmStatus(target)));
   const instances = existing.flatMap(({ bot, target }, index) => {
     const status = statuses[index];
     if (!status) return [];
@@ -6882,7 +7015,7 @@ async function localVmInventoryPayload() {
     const entry = localVmInventoryEntry(bot, status, inUse);
     return entry ? [entry] : [];
   });
-  return { instances, maxInstances: localVmMaxInstances(cfg), available: true, problem: null };
+  return { backend, instances, maxInstances: localVmMaxInstances(cfg), available: true, problem: null };
 }
 
 bus.subscribe((event: RuntimeEvent) => {
@@ -8721,7 +8854,7 @@ async function startTurn(
         if (owner && owner.threadId !== claimThreadId) {
           throw new Error("the Local VM moved on to another turn");
         }
-        return containerComputerFrame(undefined, undefined, localVmTarget);
+        return localVmFrame(localVmTarget);
       };
       const autoPinAllowed = () => {
         const liveBot = store.bot(bot.id);
@@ -8735,7 +8868,7 @@ async function startTurn(
         }
       };
       /** Idempotent per turn; a lazy attach leases the target it mounted against, not whatever resolves when the first screen call arrives. */
-      const claimAutoLocalVm = async (claimThreadId: string, pinnedTarget?: LocalVmTarget): Promise<{ target: LocalVmTarget; runtime: Runtime }> => {
+      const claimAutoLocalVm = async (claimThreadId: string, pinnedTarget?: LocalVmTarget): Promise<{ target: LocalVmTarget; status: LocalVmStatus }> => {
         const localVmTarget = pinnedTarget ?? localVmThreadTargets.get(claimThreadId) ?? { ...localVmTargetForThread(bot.id, claimThreadId) };
         await bindTurnComputer(resourceOwner, `computer:vm:${localVmTarget.key}`, true);
         if (localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(localVmTarget.key)) {
@@ -8765,7 +8898,7 @@ async function startTurn(
           dropLease();
           throw error;
         }
-        if (!localVm.ready || !localVm.runtime) {
+        if (!localVm.ready) {
           dropLease();
           throw new Error(`${localVm.problem ?? "the Local VM is not ready"} (App Settings → Computers)`);
         }
@@ -8777,7 +8910,7 @@ async function startTurn(
         }
         previewCapture = localVmPreviewFor(localVmTarget, claimThreadId);
         pinAutoSurface("vm");
-        return { target: localVmTarget, runtime: localVm.runtime };
+        return { target: localVmTarget, status: localVm };
       };
 
       // Fenced to this dispatch generation, so a rejection landing after settle never touches a newer turn.
@@ -8826,22 +8959,25 @@ async function startTurn(
           throw new Error("this model cannot use the Local VM — choose Claude or an ACP model provider, or select another computer destination");
         }
         if (!strict && localVmMode(cfg) === "pool") {
-          const poolCandidate = poolLocalVmTarget(localVmSeatPool.candidate(threadId, localVmPoolSeatHolder));
+          const poolCandidate = poolSeatTarget(localVmSeatPool.candidate(threadId, localVmPoolSeatHolder));
           if (!localVmSeen.has(poolCandidate.key) && !opts?.automationSource) return false;
         }
         const localVmTarget = { ...localVmTargetForThread(bot.id, threadId) };
-        let lazyReadyVm: { runtime: Runtime } | null = null;
+        let lazyReadyVm: LocalVmStatus | null = null;
         if (!strict) {
           if (!localVmSeen.has(localVmTarget.key) && !opts?.automationSource) return false;
-          const seen = await containerComputerStatus(undefined, undefined, localVmTarget).catch(() => null);
-          if (!seen || !autoLocalVmAttachable(seen)) return false;
+          const seen = await localVmStatus(localVmTarget).catch(() => null);
+          if (!seen || !localVmAutoAttachable(seen)) return false;
+          // An explicit Space delete removes ownership too. Even unattended
+          // Auto turns must not turn that decision into a new image download.
+          if (seen.backend === "cua-spaces" && seen.container === "missing" && !seen.managed) return false;
           if (localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(localVmTarget.key)) return false;
-          if (seen.ready && seen.runtime) lazyReadyVm = { runtime: seen.runtime };
+          if (seen.ready) lazyReadyVm = seen;
         }
         try {
           if (lazyReadyVm) {
-            integrations.localComputer = containerComputerMcp(
-              lazyReadyVm.runtime,
+            integrations.localComputer = localVmMcp(
+              lazyReadyVm,
               controlIntegration(bot.id, threadId, dispatchClaimId),
               localVmTarget,
             );
@@ -8869,8 +9005,8 @@ async function startTurn(
             return true;
           }
           const claimed = await claimAutoLocalVm(threadId);
-          integrations.localComputer = containerComputerMcp(
-            claimed.runtime,
+          integrations.localComputer = localVmMcp(
+            claimed.status,
             controlIntegration(bot.id, threadId, dispatchClaimId),
             claimed.target,
           );
@@ -9082,6 +9218,7 @@ async function startTurn(
       const computerPromptKind = resolveComputerPromptKind({
         kind: computerKind,
         vmPrivate: localVmMode(cfg) === "per-bot",
+        vmSpaceOs: localVmTargetForStatus(bot.id, threadId).space?.os ?? null,
       });
       const coordinationNode = opts?.coordination ? coordinator.node(opts.coordination.id) : undefined;
       if (opts?.coordination && (!coordinationNode || coordinationNode.status !== "running" || roomHandoffProblem(coordinationNode,
@@ -9843,35 +9980,58 @@ async function deleteBotWithLifecycle(botId: string, revalidate: () => void = ()
         releaseComputerLifecycle();
         return deletionResponse( 409, { error: "this bot or one of its channels is securely saving a credential" });
       }
-      let claimedLocalVmTarget: LocalVmTarget | null = null;
+      let claimedLocalVmTargets: LocalVmTarget[] = [];
       try {
-        let localVmCleanup: { target: LocalVmTarget; removeContainer: boolean } | null = null;
-        if (localVmMode(cfg) === "per-bot") {
-          const target = perBotLocalVmTarget(bot.id);
-          if (localVmActiveThreads.has(target.key) || localVmLifecycleBusy.has(target.key)) {
-            return deletionResponse( 409, { error: "stop this bot's Local VM turn or setup action before deleting the bot" });
-          }
-          if (localVmLeaseFor(target).current(localVmOwnerBusy)) {
-            return deletionResponse(409, { error: "stop this bot's Local VM turn before deleting the bot" });
-          }
-          // Hold the target from preflight through deletion, so nothing recreates the container in between.
-          localVmLifecycleBusy.add(target.key);
-          claimedLocalVmTarget = target;
-          const vm = await containerComputerStatus(undefined, undefined, target);
-          if (!vm.daemonUp && existsSync(target.workspaceDir)) {
-            return deletionResponse( 409, {
-              error: "start the container runtime so OpenMausBot can remove this bot's Local VM while deleting it",
-            });
-          }
-          if (vm.container !== "missing" && !vm.managed) {
+        const containerTarget = perBotLocalVmTarget(bot.id);
+        const spaceTargets = (["linux", "macos"] as const).map((os) => cuaSpaceTarget(containerTarget, os));
+        // Backend/mode changes leave old desktops intact. Deleting their bot
+        // must still erase its container workspace and both owned OS Spaces.
+        const targets = [containerTarget, ...spaceTargets];
+        if (targets.some((target) => localVmActiveThreads.has(target.key) || localVmLifecycleBusy.has(target.key))) {
+          return deletionResponse(409, { error: "stop this bot's Local VM turn or setup action before deleting the bot" });
+        }
+        if (targets.some((target) => localVmLeaseFor(target).current(localVmOwnerBusy))) {
+          return deletionResponse(409, { error: "stop this bot's Local VM turn before deleting the bot" });
+        }
+        for (const target of targets) localVmLifecycleBusy.add(target.key);
+        claimedLocalVmTargets = targets;
+        const vm = await containerComputerStatus(undefined, undefined, containerTarget);
+        if (!vm.daemonUp && existsSync(containerTarget.workspaceDir)) {
+          return deletionResponse(409, {
+            error: "start the container runtime so OpenMausBot can remove this bot's Local VM while deleting it",
+          });
+        }
+        if (vm.container !== "missing" && !vm.managed) {
+          return deletionResponse(409, {
+            error: `The container named ${vm.container_name} was not created by OpenMausBot. Remove it manually before deleting this bot`,
+          });
+        }
+        const localVmCleanup: Array<{ target: LocalVmTarget; removeDesktop: boolean }> = [
+          { target: containerTarget, removeDesktop: vm.container !== "missing" },
+        ];
+        // Only Spaces with this data folder's ownership receipt are ever
+        // deleted, so a bot without one never needs Cua (or its daemon).
+        const ownedSpaceTargets = spaceTargets.filter((target) => target.space && cuaSpaceOwnership(target.space.name));
+        const cua = ownedSpaceTargets.length > 0 ? await cuaSpacesAvailability() : null;
+        if (cua?.installed) {
+          const existing = await existingCuaSpaces(ownedSpaceTargets).catch(() => null);
+          if (!existing) {
             return deletionResponse(409, {
-              error: `The container named ${vm.container_name} was not created by OpenMausBot. Remove it manually before deleting this bot`,
+              error: "open Cua Spaces so OpenMausBot can remove this bot's Local VM while deleting it",
             });
           }
-          localVmCleanup = {
-            target,
-            removeContainer: vm.container !== "missing",
-          };
+          for (const target of existing) {
+            const status = await localVmStatus(target);
+            if (status.problem && status.container === "missing") {
+              return deletionResponse(409, { error: status.problem });
+            }
+            if (status.container !== "missing" && status.managed) localVmCleanup.push({ target, removeDesktop: true });
+          }
+          if (localVmCleanup.some(({ target }) => target.space) && (cua.problem || !cua.daemonUp)) {
+            return deletionResponse(409, {
+              error: cua.problem ?? "open Cua Spaces so OpenMausBot can remove this bot's Local VM while deleting it",
+            });
+          }
         }
 
         const vpsInventory = await vps.listManagedVpsComputers(cfg, managedBoatOwners());
@@ -9911,15 +10071,18 @@ async function deleteBotWithLifecycle(botId: string, revalidate: () => void = ()
           for (const instance of ownedVpsComputers) {
             await vps.removeManagedVpsComputer(cfg, managedBoatOwners(), instance.name, instance.name);
           }
-          if (localVmCleanup) {
-            if (localVmCleanup.removeContainer) {
-              await containerComputerAction("remove", undefined, undefined, localVmCleanup.target);
-            }
-            await removeDirectory(localVmCleanup.target.workspaceDir, { recursive: true, force: true });
-            localVmSeen.delete(localVmCleanup.target.key);
-            localVmIdles.get(localVmCleanup.target.key)?.cancel();
-            localVmIdles.delete(localVmCleanup.target.key);
-            localVmLeases.forget(localVmCleanup.target.key);
+          for (const cleanup of localVmCleanup) {
+            if (cleanup.removeDesktop) await localVmAction("remove", cleanup.target);
+            // Unlike the standalone "Delete VM" action, deleting the bot is
+            // a complete erasure: its now-ownerless desktop files and browser
+            // session must not remain hidden on disk or block the event loop.
+            // A Space keeps its files inside the Space, removed above.
+            if (!cleanup.target.space) await removeDirectory(cleanup.target.workspaceDir, { recursive: true, force: true });
+            if (cleanup.target.space) clearLocalVmSpaceIdleStop(cleanup.target.key);
+            localVmSeen.delete(cleanup.target.key);
+            localVmIdles.get(cleanup.target.key)?.cancel();
+            localVmIdles.delete(cleanup.target.key);
+            localVmLeases.forget(cleanup.target.key);
           }
           // Invalidate every bot-callable bearer before the first asynchronous teardown step.
           for (const task of store.tasks(bot.id)) revokeInternalCapabilitiesForThread(task.threadId);
@@ -9937,14 +10100,18 @@ async function deleteBotWithLifecycle(botId: string, revalidate: () => void = ()
           cancelPeerApprovalsFor(bot.id);
           computerControl.forget(bot.id);
           computerControlRevision.delete(bot.id);
-          const target = perBotLocalVmTarget(bot.id);
-          localVmIdles.get(target.key)?.cancel();
-          localVmIdles.delete(target.key);
+          const container = perBotLocalVmTarget(bot.id);
+          for (const target of [container, cuaSpaceTarget(container, "linux"), cuaSpaceTarget(container, "macos")]) {
+            localVmIdles.get(target.key)?.cancel();
+            localVmIdles.delete(target.key);
+          }
           // Re-check the reviewed receipt at the final durable mutation, so a concurrent profile edit cannot be erased under a stale approval.
           revalidate();
           store.deleteBot(bot.id, setupRequest);
+          cuaSpaceLabels.delete(bot.id);
           skillReview.dropBot(bot.id);
           memoryUpkeep.forgetBot(bot.id);
+          // Removing schedules is not a security revocation. Keep them intact
           routines!.disableForBot(bot.id);
           webhooks.disableForBot(bot.id);
           calendarCalls!.removeBot(bot.id);
@@ -9967,7 +10134,7 @@ async function deleteBotWithLifecycle(botId: string, revalidate: () => void = ()
         }
         return deletionResponse( 200, { ok: true });
       } finally {
-        if (claimedLocalVmTarget) localVmLifecycleBusy.delete(claimedLocalVmTarget.key);
+        for (const target of claimedLocalVmTargets) localVmLifecycleBusy.delete(target.key);
         releaseComputerLifecycle();
         releasePhoneSecretMutation();
       }
@@ -11022,13 +11189,13 @@ async function runClaimedGroupMemberTurn(
       if (!setupIsCurrent()) {
         return false;
       }
-      if (!vm.ready || !vm.runtime) throw new Error(vm.problem ?? "the Local VM is not ready");
+      if (!vm.ready) throw new Error(vm.problem ?? "the Local VM is not ready");
       const owner = localVmLeaseFor(target).current(localVmOwnerBusy);
       if (owner?.threadId !== threadId || owner.botId !== readyBot.id) {
         throw new Error("the Local VM lease expired while preparing the turn");
       }
-      integrations.localComputer = containerComputerMcp(
-        vm.runtime,
+      integrations.localComputer = localVmMcp(
+        vm,
         controlIntegration(readyBot.id, threadId, internalGeneration, { localVmTarget: target }),
         target,
       );
@@ -11109,6 +11276,7 @@ async function runClaimedGroupMemberTurn(
   const roomComputerPromptKind = resolveComputerPromptKind({
     kind: roomTeamComputer || roomComputerKind === "box" ? "box" : roomVmTarget ? "vm" : roomComputerKind,
     vmPrivate: localVmMode(cfg) === "per-bot",
+    vmSpaceOs: roomVmTarget?.space?.os ?? null,
   });
   {
     const crossing = claimRecallCrossings(threadId, recentLines.filter((line) => line.private).map((line) => line.threadId));
@@ -13079,16 +13247,19 @@ function stderrOf(err: unknown): string {
   return typeof s === "string" ? s : Buffer.isBuffer(s) ? s.toString("utf8") : "";
 }
 
-async function localVmPayload(target: LocalVmTarget, auth: RequestAuth) {
-  const status = await containerComputerStatus(undefined, undefined, target);
+function localVmStatusPayload(status: LocalVmStatus, target: LocalVmTarget, auth: RequestAuth) {
   return {
     ...localVmViewerStatus(status, auth),
     stop_reason: localVmStopReason(target.key, status),
-    commands: setupCommands(status.runtime, process.platform, target),
+    commands: localVmSetupCommands(status, target),
     idle_timeout_ms: localVmIdleMs(),
     mode: localVmMode(cfg),
     max_instances: localVmMaxInstances(cfg),
   };
+}
+
+async function localVmPayload(target: LocalVmTarget, auth: RequestAuth) {
+  return localVmStatusPayload(await localVmStatus(target), target, auth);
 }
 
 async function readyLocalVmForTurn(botId: string, target: LocalVmTarget, isCurrent = () => true) {
@@ -13097,27 +13268,39 @@ async function readyLocalVmForTurn(botId: string, target: LocalVmTarget, isCurre
   const pooled = target.key.startsWith("pool:");
   const ownsProvision = !pooled && !localVmProvisionBusy;
   if (ownsProvision) localVmProvisionBusy = true;
-  let status: ContainerComputerStatus;
+  let status: LocalVmStatus;
   try {
-    status = await containerComputerStatus(undefined, undefined, target);
+    status = await localVmStatus(target);
     noteLocalVmSeen(target, status);
     if (!isCurrent()) return status;
-    const action = localVmWakeAction(status);
-    if (status.ready || !action || !status.runtime) return status;
+    const action = localVmWake(status);
+    if (status.ready || !action) return status;
+    // Another creation is already mid-flight and its container is not yet
+    // visible to a count, so the safe answer is the inspected status —
+    // exactly what the over-cap path below returns.
     if (action === "run" && !pooled && !ownsProvision) return status;
 
     if (action === "run" && target.key.startsWith("bot:")) {
-      const count = await existingPerBotLocalVmCount(status.runtime);
-      if (!isCurrent() || count >= localVmMaxInstances(cfg)) return status;
+      const count = await existingPerBotLocalVmCount();
+      if (!isCurrent() || count === null || count >= localVmMaxInstances(cfg)) return status;
     }
 
     broadcast({ kind: "computer", botId, state: "provisioning" });
     try {
-      status = await containerComputerAction(action, undefined, undefined, target);
-    } catch {
-      // `run` can throw after the container exists, so arm the idle backstop anyway.
+      if (target.space) clearLocalVmSpaceIdleStop(target.key);
+      status = await localVmAction(action, target);
+    } catch (error) {
+      // Keep the inspected status: its `problem` names the real obstacle,
+      // which is more use to the person than "podman run exited non-zero".
+      // `run` can throw after the container exists, so arm the idle
+      // backstop anyway — expiry defers while the target is busy and its
+      // remove step no-ops unless a fresh probe sees a running container.
+      // The problem text stays as inspected: cheaply telling a half-created
+      // container from none here would need another container probe. Cua's
+      // own error is the specific one (a missing macOS Local Network grant,
+      // a failed image download), so a Space reports that instead.
       localVmIdleFor(target).touch();
-      return status;
+      return status.backend === "cua-spaces" && error instanceof Error ? { ...status, problem: error.message } : status;
     }
   } finally {
     if (ownsProvision) localVmProvisionBusy = false;
@@ -13126,20 +13309,30 @@ async function readyLocalVmForTurn(botId: string, target: LocalVmTarget, isCurre
   localVmIdleFor(target).touch();
 
   // The container is up before Cua Driver is: wait rather than fail the turn.
-  const deadline = Date.now() + LOCAL_VM_DESKTOP_WAIT_MS;
+  // A macOS Space boots a whole VM.
+  const deadline = Date.now() + (target.space?.os === "macos" ? LOCAL_VM_MACOS_BOOT_WAIT_MS : LOCAL_VM_DESKTOP_WAIT_MS);
   while (isCurrent() && !status.ready && status.container === "running" && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     if (!isCurrent()) break;
-    status = await containerComputerStatus(undefined, undefined, target);
+    status = await localVmStatus(target);
   }
   return status;
 }
 
-async function existingPerBotLocalVmCount(runtime: Runtime) {
-  return (await discoverExistingPerBotLocalVms(store.bots, runtime)).length;
+/** Per-bot desktops that exist now, for the capacity limit; null when the
+ * backend cannot be inspected, so a create is refused rather than guessed. */
+async function existingPerBotLocalVmCount(): Promise<number | null> {
+  if (localVmBackend(cfg) === "cua-spaces") {
+    const existing = await existingCuaSpaces(perBotCuaSpaceCandidates().map(({ target }) => target)).catch(() => null);
+    return existing ? existing.length : null;
+  }
+  const runtime = await containerRuntimeStatus();
+  if (!runtime.runtime || !runtime.daemonUp) return null;
+  return (await discoverExistingPerBotLocalVms(store.bots, runtime.runtime)).length;
 }
 
 async function perBotLocalVmCountForModeChange(): Promise<number | null> {
+  if (localVmBackend(cfg) === "cua-spaces") return existingPerBotLocalVmCount();
   const targets = [...new Map(store.bots.map((bot) => {
     const target = perBotLocalVmTarget(bot.id);
     return [target.key, target] as const;
@@ -13149,7 +13342,7 @@ async function perBotLocalVmCountForModeChange(): Promise<number | null> {
   if (!runtime.runtime || !runtime.daemonUp) {
     return targets.some((target) => existsSync(target.workspaceDir)) ? null : 0;
   }
-  return existingPerBotLocalVmCount(runtime.runtime);
+  return existingPerBotLocalVmCount();
 }
 
 function editionForSettings(status: EditionStatus) {
@@ -13214,6 +13407,8 @@ function configStatus() {
       mode: localVmMode(cfg),
       maxInstances: localVmMaxInstances(cfg),
       idleTimeoutMinutes: localVmIdleTimeoutMinutes(cfg),
+      backend: localVmBackend(cfg),
+      spacesOs: localVmSpacesOs(cfg),
     },
     features: {
       skillAuthoring: skillAuthoringEnabled(cfg),
@@ -13616,7 +13811,8 @@ ROUTES.push(createBotSettingsRoutes({
 }));
 ROUTES.push(createBotPatchRoutes({
   store, cfg, registry, sessions, browserRuntime, browserLive, memoryUpkeep, cacheKeepWarm, hostedModels, supportsApprovalMode,
-  routines: () => routines, activeVpsThreads,
+  routines: () => routines, activeVpsThreads, localVmModeChangeBusy: () => localVmModeChangeBusy,
+  localVmLifecycleBusy, localVmActiveThreads,
   hostedWorkspace: HOSTED_WORKSPACE, hostedFullAccessRefusal: HOSTED_FULL_ACCESS_REFUSAL, desktopManaged: DESKTOP_MANAGED, maxWorkspaceBots: MAX_WORKSPACE_BOTS,
   broadcast, wireBot, publicGroupState, audienceChanged, storedAvatarExists, requestedTaskBot, threadBusy, activeGroupTurnForBot,
   checkedModelSelection, engineSwitchNeedsAsk, currentBrowserSession, interruptAllDirectThreads, cancelGroupTurnOperations,
@@ -13863,6 +14059,7 @@ ROUTES.push(createComputerRoutes({
   localVmProvisionBusy: { get: () => localVmProvisionBusy, set: (busy) => { localVmProvisionBusy = busy; } },
   localVmModeChangeBusy: { get: () => localVmModeChangeBusy },
   localVmOwnerBusy, localVmIdleMs, localVmLeaseFor, localVmIdleFor, localVmTargetForBot, localVmTargetForStatus,
+  sharedLocalVmTarget, cuaSpaceFor, clearLocalVmSpaceIdleStop, localVmStatusPayload,
   localVmPayload, localVmInventoryPayload, existingPerBotLocalVmCount, teamComputersPayload, teamComputerInUse,
   managedBoatOwners, providerTransitionMessage, botHasActiveTurn, botComputerControlKey, botComputerControlSnapshot,
   computerPreviewBot, computerPreviewSurface, claimTeamComputerLifecycle, claimBotComputerLifecycle,
@@ -13877,6 +14074,15 @@ ROUTES.push(createStatusRoutes({
 }));
 
 ROUTES.push(desktopViewer.route);
+ROUTES.push(createCuaSpacesRoutes({
+  availability: cuaSpacesAvailability,
+  previewBot: computerPreviewBot,
+  previewSurface: computerPreviewSurface,
+  target: localVmTargetForStatus,
+  status: localVmStatus,
+  touch: (target) => localVmIdleFor(target).touch(),
+  viewerLink: cuaSpaceViewerLink,
+}));
 
 // Live calls: the client holds the WebRTC audio; the key never leaves the harness, which creates the session.
 function liveBotFor(botId: string): LiveBot {
@@ -14725,16 +14931,20 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         const body = await readInternalBody();
         const requestedPath = typeof body.path === "string" ? body.path : "";
         const requestedName = typeof body.name === "string" ? body.name : undefined;
+        let vm: LocalVmTarget | undefined;
         try {
-          const vm = await attachmentVmForTurn(internalCapability);
+          vm = await attachmentVmForTurn(internalCapability);
+          // A Space mounts no host folder: stage the one requested file.
+          const staged = vm?.space ? await stageCuaSpaceFile(vm, requestedPath) : null;
           const outcome = await attachForTurn(internalCapability, MAX_ATTACHED_FILES_PER_TURN, {
             save: () => {
+              // The agents capability carries no VM; the thread's claimed desktop does.
               return saveBotAttachment({
-                path: requestedPath,
+                path: staged?.path ?? requestedPath,
                 name: requestedName,
                 // The attachment store is not a source: only the bot's own files are.
                 roots: messageFileRootsForThread(from.id, threadId).filter((root) => root !== ATTACHMENTS_DIR),
-                ...(vm ? { guest: { root: VM_WORKSPACE_GUEST, host: vm.workspaceDir } } : {}),
+                ...(staged ? { guest: staged.guest } : vm && !vm.space ? { guest: { root: VM_WORKSPACE_GUEST, host: vm.workspaceDir } } : {}),
                 // Saved outside those folders this turn, never from the data dir, which holds every bot's memory and the app's state.
                 ...(internalCapability.deliversSavedFiles && internalCapability.turnStartedAt !== undefined
                   ? { savedThisTurn: { since: internalCapability.turnStartedAt, refuse: [DATA_DIR] } }
@@ -14753,7 +14963,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
               });
             },
             discard: (saved) => deleteAttachment(saved.attachment.path),
-          });
+          }).finally(() => staged?.dispose());
           if (outcome.status === "limit") {
             return json(res, 429, { error: `You already attached ${MAX_ATTACHED_FILES_PER_TURN} files this turn. Put the rest in one document or archive summary instead.` });
           }
@@ -14768,7 +14978,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         } catch (error) {
           const status = typeof (error as { status?: unknown }).status === "number" ? (error as { status: number }).status : 500;
           const message = status === 404
-            ? `No file was found at ${requestedPath}. Save it under /home/cua/workspace (or your working folder) and pass its exact path.`
+            ? `No file was found at ${requestedPath}. Save it in ${vm?.space ? "your home folder in the Space" : "/home/cua/workspace (or your working folder)"} and pass its exact path.`
             : error instanceof Error ? error.message : "could not attach that file";
           return json(res, status, { error: message });
         }
@@ -14782,14 +14992,12 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         try {
           const vm = await attachmentVmForTurn(internalCapability);
           if (!vm) return json(res, 409, { error: "You have no Local VM desktop in this turn, so there is nowhere to run a command." });
-          const runtime = (await containerRuntimeStatus()).runtime;
           requireActiveInternalCapability();
-          if (!runtime || !internalCapabilityIsActive({ ...internalCapability, localVmTarget: vm }) ||
+          if (!internalCapabilityIsActive({ ...internalCapability, localVmTarget: vm }) ||
               botComputerControlSnapshot(internalSender.id).held) {
             return json(res, 409, { error: "The Local VM is no longer available to this turn." });
           }
-          const result = await containerExec(vm, typeof body.command === "string" ? body.command : "", {
-            runtime,
+          const result = await localVmExec(vm, typeof body.command === "string" ? body.command : "", {
             timeoutSeconds: typeof body.timeout_seconds === "number" ? body.timeout_seconds : undefined,
           });
           localVmIdleFor(vm).touch();

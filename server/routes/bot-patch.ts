@@ -11,7 +11,9 @@ import { parseVisibility } from "../bot-visibility.ts";
 import type { BrowserLive } from "../browser-live.ts";
 import type { BrowserRuntime } from "../browser-runtime.ts";
 import type { CacheKeepWarm } from "../cache-keepwarm.ts";
+import { cuaHost, cuaSpaceTarget } from "../cua-spaces-computer.ts";
 import { cloudBackendChangeError } from "../cloud-backend.ts";
+import { perBotLocalVmTarget } from "../container-computer.ts";
 import * as composio from "../composio.ts";
 import type { AppConfig } from "../config.ts";
 import type { ModelSelection } from "../contracts.ts";
@@ -44,6 +46,9 @@ export interface BotPatchRouteDeps {
   supportsApprovalMode: ReturnType<typeof createApprovalModeSupport>;
   routines(): RoutineManager | null;
   activeVpsThreads: { has(botId: string): boolean };
+  localVmModeChangeBusy(): boolean;
+  localVmLifecycleBusy: Pick<Set<string>, "has">;
+  localVmActiveThreads: Pick<Map<string, string>, "has">;
   /** Full access comes only from the workspace policy. */
   hostedWorkspace: boolean;
   hostedFullAccessRefusal: string;
@@ -72,6 +77,7 @@ export interface BotPatchRouteDeps {
 export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
   const {
     store, cfg, registry, sessions, browserRuntime, browserLive, memoryUpkeep, cacheKeepWarm, hostedModels, supportsApprovalMode, activeVpsThreads,
+    localVmModeChangeBusy, localVmLifecycleBusy, localVmActiveThreads,
     hostedWorkspace: HOSTED_WORKSPACE, hostedFullAccessRefusal: HOSTED_FULL_ACCESS_REFUSAL, desktopManaged: DESKTOP_MANAGED, maxWorkspaceBots: MAX_WORKSPACE_BOTS,
     broadcast, wireBot, publicGroupState, audienceChanged, storedAvatarExists, requestedTaskBot, threadBusy, activeGroupTurnForBot,
     checkedModelSelection, engineSwitchNeedsAsk, currentBrowserSession, interruptAllDirectThreads, cancelGroupTurnOperations,
@@ -329,6 +335,24 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       if (body.cloudBackend !== undefined) {
         const backendError = cloudBackendChangeError(Boolean(existingBot?.busy), activeVpsThreads.has(m[1]));
         if (backendError) return json(res, 409, { error: backendError });
+      }
+      if (Object.prototype.hasOwnProperty.call(body, "vmOs")) {
+        if (body.vmOs !== null && body.vmOs !== "linux" && body.vmOs !== "macos") {
+          return json(res, 400, { error: "vmOs must be null (the default), linux, or macos" });
+        }
+        if (body.vmOs === "macos" && !cuaHost().macosSupported) {
+          return json(res, 409, { error: "macOS Spaces need a Mac with Apple silicon" });
+        }
+        // The OS picks which Space a turn claims; panel setup and target
+        // settings changes hold the same fence as a running conversation.
+        const osChanged = (body.vmOs ?? undefined) !== existingBot?.vmOs;
+        const containerTarget = perBotLocalVmTarget(m[1]);
+        const spaceTargets = (["linux", "macos"] as const).map((os) => cuaSpaceTarget(containerTarget, os));
+        if (osChanged && (existingBot?.busy || localVmModeChangeBusy() ||
+          spaceTargets.some((target) => localVmLifecycleBusy.has(target.key) || localVmActiveThreads.has(target.key)))) {
+          return json(res, 409, { error: "stop this bot's work and Local VM setup before changing its Local VM OS" });
+        }
+        patch.vmOs = body.vmOs ?? undefined;
       }
       if (body.cwd !== undefined) {
         const checked = validateBotCwd(body.cwd);
@@ -601,6 +625,15 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
           patch.browserProfile !== freshBrowserBot.browserProfile &&
           (freshBrowserBot.busy || browserRuntime.heldBy(currentBrowserSession(freshBrowserBot.id, freshBrowserBot.browserProfile)))) {
         return json(res, 409, { error: "Stop the bot and release browser control before changing its profile." });
+      }
+      if (Object.hasOwn(body, "vmOs") && (body.vmOs ?? undefined) !== freshBrowserBot?.vmOs) {
+        const containerTarget = perBotLocalVmTarget(m[1]);
+        if (freshBrowserBot?.busy || localVmModeChangeBusy() || (["linux", "macos"] as const).some((os) => {
+          const target = cuaSpaceTarget(containerTarget, os);
+          return localVmLifecycleBusy.has(target.key) || localVmActiveThreads.has(target.key);
+        })) {
+          return json(res, 409, { error: "stop this bot's work and Local VM setup before changing its Local VM OS" });
+        }
       }
       if (profile.patch.soul !== undefined) {
         if (freshBrowserBot) assertTeamComputerChangeIdle(freshBrowserBot, { ...freshBrowserBot, ...patch } as BotRecord);

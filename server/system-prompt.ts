@@ -2,7 +2,7 @@
 import { soulSystemPrompt } from "./bot-folder.ts";
 import { agentsToolBridged } from "./drivers/agents-bridge.ts";
 import { teammateAvailabilityPrompt, type RosterMember } from "./peer-roster.ts";
-import type { ConnectorToolGrant } from "../shared/wire.ts";
+import type { ConnectorToolGrant, VmOs } from "../shared/wire.ts";
 import { loginLabel, type LoginPlace } from "../shared/logins.ts";
 import { isConversational, type ReplyStyle } from "../shared/reply-style.ts";
 
@@ -69,14 +69,16 @@ export function buildSystemPrompt(
 }
 
 // "box" is Boat's persisted kind literal.
-export type ComputerPromptKind = "vm-private" | "vm-shared" | "box" | "vps" | "local";
+export type ComputerPromptKind = "vm-private" | "vm-shared" | "space-linux" | "space-macos" | "box" | "vps" | "local";
 
 export type ComputerPromptKindInput = {
   kind: "vm" | "box" | "vps" | "local" | null;
   vmPrivate: boolean;
+  vmSpaceOs: VmOs | null;
 };
 
 export function resolveComputerPromptKind(input: ComputerPromptKindInput): ComputerPromptKind | null {
+  if (input.kind === "vm" && input.vmSpaceOs) return input.vmSpaceOs === "macos" ? "space-macos" : "space-linux";
   if (input.kind === "vm") return input.vmPrivate ? "vm-private" : "vm-shared";
   if (input.kind === "box") return "box";
   if (input.kind === "vps") return "vps";
@@ -93,6 +95,10 @@ const COMPUTER_PARAGRAPH: Record<ComputerPromptKind, string> = {
     " You have your own isolated Cua sandbox: a Linux desktop in a container reserved for this bot. Only /home/cua/workspace is durable; save downloads, repositories, working files, and browser profiles there because everything else inside the VM is disposable. No other host folder is mounted. Run every command with vm_exec, which returns the exit code and the output as text; do not type commands into a terminal window and read screenshots. Create files there with vm_exec too (a shell heredoc or a script it runs); your host file tools cannot reach the VM. To give the user a file you made there (a report, image, audio, video, spreadsheet or slides), call attach_file with its path once it is saved; it reports an error if the file is missing. A path inside the VM cannot be opened from chat, so do not paste one as a link. Use the computer tools for the desktop, accessibility and windows. Inspect the desktop state before acting, prefer accessibility targets over raw coordinates, and work carefully.",
   "vm-shared":
     " You have a shared, isolated Cua sandbox: a Linux desktop in a container on this machine. Only /home/cua/workspace is durable; save downloads, repositories, working files, and browser profiles there because everything else inside the VM is disposable. No other host folder is mounted. Run every command with vm_exec, which returns the exit code and the output as text; do not type commands into a terminal window and read screenshots. Create files there with vm_exec too (a shell heredoc or a script it runs); your host file tools cannot reach the VM. To give the user a file you made there (a report, image, audio, video, spreadsheet or slides), call attach_file with its path once it is saved; it reports an error if the file is missing. A path inside the VM cannot be opened from chat, so do not paste one as a link. Use the computer tools for the desktop, accessibility and windows. Inspect the desktop state before acting, prefer accessibility targets over raw coordinates, and work carefully.",
+  "space-linux":
+    " You work in an isolated Cua Space on this machine: a Linux desktop whose whole disk persists until the Space is deleted, so keep downloads, repositories, working files, and browser profiles in your home folder. No host folder is mounted. Run every command with vm_exec, which returns the exit code and the output as text; do not type commands into a terminal window and read screenshots. Create files there with vm_exec too (a shell heredoc or a script it runs); your host file tools cannot reach the Space. To give the user a file you made there (a report, image, audio, video, spreadsheet or slides), call attach_file with its path once it is saved; it reports an error if the file is missing. A path inside the Space cannot be opened from chat, so do not paste one as a link. Use the computer tools (computer_screenshot, computer_click, computer_type, computer_key, the window and accessibility tools) for the desktop. Inspect the desktop state before acting, prefer accessibility targets over raw coordinates, and work carefully.",
+  "space-macos":
+    " You work in an isolated Cua Space on this machine: a macOS virtual machine whose whole disk persists until the Space is deleted, so keep downloads, repositories and working files in your home folder. Safari and Google Chrome are installed; Homebrew and the developer tools are not. No host folder is mounted. Run every command with vm_exec, which returns the exit code and the output as text; do not type commands into Terminal and read screenshots. Create files there with vm_exec too (a shell heredoc or a script it runs); your host file tools cannot reach the Space. To give the user a file you made there (a report, image, audio, video, spreadsheet or slides), call attach_file with its path once it is saved; it reports an error if the file is missing. A path inside the Space cannot be opened from chat, so do not paste one as a link. Use the computer tools (computer_screenshot, computer_click, computer_type, computer_key, computer_hotkey, the window and accessibility tools) for the desktop; macOS shortcuts use the command key. Inspect the desktop state before acting, prefer accessibility targets over raw coordinates, and work carefully.",
   box: " You control the assigned cloud computer. Inspect it with screenshots; click coordinates refer to the full image. Use the advertised computer tools for desktop actions and shell commands.",
   vps:
     " You have your own self-hosted remote Linux computer through the official Cua tools. This is the user's own VPS; using it does not require a Boat API key. Its filesystem is disposable: everything on it is wiped whenever its container is recreated, so keep long-lived work somewhere durable — push it to a remote, or hand the results back in chat — instead of leaving it only on that computer. Inspect the desktop state before acting, prefer accessibility targets over raw coordinates, and act carefully.",

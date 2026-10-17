@@ -30,12 +30,17 @@ import { loginPlace } from "../shared/logins.ts";
 describe("resolveComputerPromptKind", () => {
   // Rows the mounts already refuse are pinned here because no dispatchable engine in the test fleet lacks the capability.
   it.each([
-    [{ kind: "vm", vmPrivate: false }, "vm-shared"],
-    [{ kind: "vm", vmPrivate: true }, "vm-private"],
-    [{ kind: "box", vmPrivate: false }, "box"],
-    [{ kind: "vps", vmPrivate: false }, "vps"],
-    [{ kind: "local", vmPrivate: false }, "local"],
-    [{ kind: null, vmPrivate: true }, null],
+    [{ kind: "vm", vmPrivate: false, vmSpaceOs: null }, "vm-shared"],
+    [{ kind: "vm", vmPrivate: true, vmSpaceOs: null }, "vm-private"],
+    [{ kind: "box", vmPrivate: false, vmSpaceOs: null }, "box"],
+    [{ kind: "vps", vmPrivate: false, vmSpaceOs: null }, "vps"],
+    [{ kind: "local", vmPrivate: false, vmSpaceOs: null }, "local"],
+    // unless the Local VM is a Cua Space: then its OS decides, in any mode
+    [{ kind: "vm", vmPrivate: true, vmSpaceOs: "linux" }, "space-linux"],
+    [{ kind: "vm", vmPrivate: false, vmSpaceOs: "macos" }, "space-macos"],
+    // a Space OS never turns another place into a VM paragraph
+    [{ kind: "local", vmPrivate: false, vmSpaceOs: "macos" }, "local"],
+    [{ kind: null, vmPrivate: true, vmSpaceOs: null }, null],
   ] as const)("resolves %j to %s", (input, expected) => {
     expect(resolveComputerPromptKind(input)).toBe(expected);
   });
@@ -47,6 +52,8 @@ describe("computerPrompt", () => {
     const paragraphs: Record<string, string> = {
       "vm-private": "your own isolated Cua sandbox",
       "vm-shared": "shared, isolated Cua sandbox",
+      "space-linux": "a Linux desktop whose whole disk persists",
+      "space-macos": "a macOS virtual machine",
       box: "You control the assigned cloud computer",
       vps: "This is the user's own VPS",
       local: "act on the user's computer",

@@ -1,25 +1,26 @@
 import { z, type ZodString } from "zod";
 import * as boat from "../boat.ts";
 import type { ComputerControl } from "../computer-control.ts";
-import { localVmMaxInstances, localVmMode, type AppConfig } from "../config.ts";
+import { localVmBackend, localVmMaxInstances, localVmMode, type AppConfig } from "../config.ts";
 import {
-  containerComputerAction,
-  containerComputerExists,
-  containerComputerScreenshot,
-  containerComputerStatus,
   SHARED_LOCAL_VM_TARGET,
-  setupCommands,
+  perBotLocalVmTarget,
   type LocalVmTarget,
-  type Runtime,
 } from "../container-computer.ts";
-import { localVmViewerStatus, viewerTargetId } from "../desktop-viewer-targets.ts";
-import type { LocalVmIdleTimer } from "../local-vm-idle.ts";
+import {
+  localVmAction,
+  localVmScreenshot,
+  localVmStatus,
+  type LocalVmStatus,
+} from "../local-vm-backend.ts";
+import { viewerTargetId } from "../desktop-viewer-targets.ts";import type { LocalVmIdleTimer } from "../local-vm-idle.ts";
 import type { LocalVmLease } from "../local-vm-lease.ts";
 import { redactSecretsInText } from "../redact.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import type { RoutineManager } from "../routines.ts";
 import type { SessionRegistry } from "../sessions.ts";
 import { sectionKey, type BotRecord, type Store } from "../store.ts";
+import type { VmOs } from "../../shared/wire.ts";
 import { teamComputerAssignment, teamComputerCreate, teamComputerOwner, type TeamComputerRecord, type TeamComputers } from "../team-computers.ts";
 import * as vps from "../vps-computer.ts";
 import type { BusyFlag, RemoteComputerProvider } from "./config.ts";
@@ -38,7 +39,7 @@ export interface ComputerRouteDeps {
   computerProviderConfigTransitions: Pick<Set<RemoteComputerProvider>, "has">;
   localVmActiveThreads: Pick<Map<string, string>, "has">;
   localVmLifecycleBusy: Pick<Set<string>, "has" | "add" | "delete">;
-  localVmSeen: Pick<Set<string>, "add">;
+  localVmSeen: Pick<Set<string>, "add" | "delete">;
   localVmImageBusy: BusyFlag;
   localVmProvisionBusy: BusyFlag;
   localVmModeChangeBusy: Pick<BusyFlag, "get">;
@@ -48,9 +49,13 @@ export interface ComputerRouteDeps {
   localVmIdleFor(target: LocalVmTarget): Pick<LocalVmIdleTimer, "touch" | "cancel">;
   localVmTargetForBot(botId: string): LocalVmTarget;
   localVmTargetForStatus(botId: string, threadId?: string): LocalVmTarget;
+  sharedLocalVmTarget(): LocalVmTarget;
+  cuaSpaceFor(base: LocalVmTarget, os: VmOs, botName?: string): LocalVmTarget;
+  clearLocalVmSpaceIdleStop(key: string): void;
+  localVmStatusPayload(status: LocalVmStatus, target: LocalVmTarget, auth: RequestAuth): unknown;
   localVmPayload(target: LocalVmTarget, auth: RequestAuth): Promise<unknown>;
   localVmInventoryPayload(): Promise<unknown>;
-  existingPerBotLocalVmCount(runtime: Runtime): Promise<number>;
+  existingPerBotLocalVmCount(): Promise<number | null>;
   teamComputersPayload(): Promise<unknown>;
   teamComputerInUse(computer: TeamComputerRecord): boolean;
   managedBoatOwners(): boat.ManagedBoatOwner[];
@@ -71,8 +76,9 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
   const {
     store, cfg, sessions, teamComputers, computerControl, controlLeaseIdSchema, boatLifecycleBusyBots,
     computerProviderConfigTransitions, localVmActiveThreads, localVmLifecycleBusy, localVmSeen, localVmImageBusy,
-    localVmProvisionBusy, localVmModeChangeBusy, localVmOwnerBusy, localVmIdleMs, localVmLeaseFor, localVmIdleFor,
-    localVmTargetForBot, localVmTargetForStatus, localVmPayload, localVmInventoryPayload, existingPerBotLocalVmCount,
+    localVmProvisionBusy, localVmModeChangeBusy, localVmOwnerBusy, localVmLeaseFor, localVmIdleFor,
+    localVmTargetForBot, localVmTargetForStatus, sharedLocalVmTarget, cuaSpaceFor, localVmStatusPayload,
+    clearLocalVmSpaceIdleStop, localVmPayload, localVmInventoryPayload, existingPerBotLocalVmCount,
     teamComputersPayload, teamComputerInUse, managedBoatOwners, providerTransitionMessage, botHasActiveTurn,
     botComputerControlKey, botComputerControlSnapshot, computerPreviewBot, computerPreviewSurface,
     claimTeamComputerLifecycle, claimBotComputerLifecycle, claimBoatInventoryRequest, claimManagedBoatMutation,
@@ -247,8 +253,11 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
       }
     }
 
+    // what the user's machine can host: which runtime is installed, whether
+    // its daemon is up, and whether the desktop image and container exist
+    // (or, on the Cua Spaces backend, the default-OS shared Space)
     if (method === "GET" && path === "/api/local-computer") {
-      return json(res, 200, await localVmPayload(SHARED_LOCAL_VM_TARGET, auth));
+      return json(res, 200, await localVmPayload(sharedLocalVmTarget(), auth));
     }
     if (method === "GET" && path === "/api/local-computer/instances") {
       res.setHeader("cache-control", "private, no-store");
@@ -261,7 +270,8 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
         return json(res, 415, { error: "content-type must be application/json" });
       }
       const action = z.enum(["pull", "run", "start", "stop", "remove"]).parse(m[1]);
-      if (localVmImageBusy.get() || localVmModeChangeBusy.get() || localVmLifecycleBusy.has(SHARED_LOCAL_VM_TARGET.key)) {
+      const target = sharedLocalVmTarget();
+      if (localVmImageBusy.get() || localVmModeChangeBusy.get() || localVmLifecycleBusy.has(target.key)) {
         return json(res, 409, { error: "another Local VM setup action is still running" });
       }
       if (localVmMode(cfg) === "per-bot" && action === "run") {
@@ -270,41 +280,39 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
       if (localVmMode(cfg) === "pool" && action === "run") {
         return json(res, 409, { error: "Pool mode creates its desktops automatically from conversation turns" });
       }
-      const vmOwner = localVmLeaseFor(SHARED_LOCAL_VM_TARGET).current(localVmOwnerBusy);
+      const vmOwner = localVmLeaseFor(target).current(localVmOwnerBusy);
       if (vmOwner && (action === "stop" || action === "remove" || action === "run")) {
         return json(res, 409, { error: "the Local VM is being used by a bot — stop that turn first" });
       }
       // A lease can lapse under a long, quiet turn, so also refuse while the thread registry or a setup action pins it.
-      if ((action === "stop" || action === "remove") && (localVmActiveThreads.has(SHARED_LOCAL_VM_TARGET.key) || localVmLifecycleBusy.has(SHARED_LOCAL_VM_TARGET.key))) {
-        return json(res, 409, { error: localVmActiveThreads.has(SHARED_LOCAL_VM_TARGET.key) ? "the Local VM is being used by a bot — stop that turn first" : "another Local VM setup action is still running" });
+      if ((action === "stop" || action === "remove") && (localVmActiveThreads.has(target.key) || localVmLifecycleBusy.has(target.key))) {
+        return json(res, 409, { error: localVmActiveThreads.has(target.key) ? "the Local VM is being used by a bot — stop that turn first" : "another Local VM setup action is still running" });
       }
       if (action === "pull") localVmImageBusy.set(true);
-      else localVmLifecycleBusy.add(SHARED_LOCAL_VM_TARGET.key);
+      else localVmLifecycleBusy.add(target.key);
       try {
-        const status = await containerComputerAction(action, undefined, undefined, SHARED_LOCAL_VM_TARGET);
+        if (target.space && (action === "run" || action === "start")) clearLocalVmSpaceIdleStop(target.key);
+        const status = await localVmAction(action, target);
         if (action === "run" || action === "start") {
-          localVmSeen.add(SHARED_LOCAL_VM_TARGET.key);
-          localVmIdleFor(SHARED_LOCAL_VM_TARGET).touch();
+          localVmSeen.add(target.key);
+          localVmIdleFor(target).touch();
         }
-        if (action === "stop" || action === "remove") localVmIdleFor(SHARED_LOCAL_VM_TARGET).cancel();
-        return json(res, 200, {
-          ...localVmViewerStatus(status, auth),
-          commands: setupCommands(status.runtime, process.platform, SHARED_LOCAL_VM_TARGET),
-          idle_timeout_ms: localVmIdleMs(),
-          mode: localVmMode(cfg),
-          max_instances: localVmMaxInstances(cfg),
-        });
+        if (action === "stop" || action === "remove") localVmIdleFor(target).cancel();
+        if (target.space) {
+          if (action === "stop" || action === "remove") clearLocalVmSpaceIdleStop(target.key);
+          if (action === "remove") localVmSeen.delete(target.key);
+        }
+        return json(res, 200, localVmStatusPayload(status, target, auth));
       } finally {
         if (action === "pull") localVmImageBusy.set(false);
-        else localVmLifecycleBusy.delete(SHARED_LOCAL_VM_TARGET.key);
+        else localVmLifecycleBusy.delete(target.key);
       }
     }
     if (method === "POST" && path === "/api/local-computer/screenshot") {
-      localVmIdleFor(SHARED_LOCAL_VM_TARGET).touch();
+      const target = sharedLocalVmTarget();
+      localVmIdleFor(target).touch();
       res.setHeader("cache-control", "private, no-store");
-      return json(res, 200, {
-        image: await containerComputerScreenshot(undefined, undefined, SHARED_LOCAL_VM_TARGET),
-      });
+      return json(res, 200, { image: await localVmScreenshot(target) });
     }
 
     m = path.match(/^\/api\/bots\/([\w-]+)\/local-computer$/);
@@ -324,8 +332,21 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
         return json(res, 409, { error: "this bot's computer is being changed or deleted — wait for it to finish" });
       }
       const action = z.enum(["run", "start", "stop", "remove"]).parse(m[2]);
-      const target = localVmTargetForBot(bot.id);
-      if (target.key === SHARED_LOCAL_VM_TARGET.key) {
+      // `os` names one of a bot's per-bot Spaces (Settings inventory rows);
+      // without it the route acts on the desktop this bot's turns use.
+      const request = z.object({ os: z.enum(["linux", "macos"]).optional() }).safeParse(await readBody(req));
+      if (!request.success) return json(res, 400, { error: "os must be linux or macos" });
+      const cuaSpaces = localVmBackend(cfg) === "cua-spaces";
+      if (request.data.os && !(cuaSpaces && action === "remove")) {
+        return json(res, 400, { error: "os applies only to deleting a Cua Space" });
+      }
+      const target = request.data.os
+        ? cuaSpaceFor(perBotLocalVmTarget(bot.id), request.data.os, bot.name)
+        : localVmTargetForBot(bot.id);
+      // A Space is addressed per bot OS even in shared mode, so its panel
+      // manages it; a shared container belongs to Settings, and pool seats
+      // to the turns that claim them.
+      if (!request.data.os && (localVmMode(cfg) === "pool" || (!cuaSpaces && target.key === SHARED_LOCAL_VM_TARGET.key))) {
         return json(res, 409, { error: "Shared mode manages this desktop in App Settings → Computers" });
       }
       if (localVmImageBusy.get() || localVmModeChangeBusy.get() || localVmLifecycleBusy.has(target.key)) {
@@ -343,11 +364,11 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
       localVmLifecycleBusy.add(target.key);
       if (action === "run") localVmProvisionBusy.set(true);
       try {
-        if (action === "run") {
-          const before = await containerComputerStatus(undefined, undefined, target);
-          if (!before.runtime) return json(res, 409, { error: before.problem ?? "No container runtime is installed" });
-          if (!(await containerComputerExists(before.runtime, target))) {
-            const count = await existingPerBotLocalVmCount(before.runtime);
+        if (action === "run" && target.key.startsWith("bot:")) {
+          const before = await localVmStatus(target);
+          if (before.container === "missing") {
+            const count = await existingPerBotLocalVmCount();
+            if (count === null) return json(res, 409, { error: before.problem ?? "The Local VMs on this computer cannot be inspected" });
             if (count >= localVmMaxInstances(cfg)) {
               return json(res, 409, {
                 error: `The per-bot Local VM limit is ${localVmMaxInstances(cfg)} — delete an unused bot VM or raise the limit in App Settings`,
@@ -355,19 +376,18 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
             }
           }
         }
-        const status = await containerComputerAction(action, undefined, undefined, target);
+        if (target.space && (action === "run" || action === "start")) clearLocalVmSpaceIdleStop(target.key);
+        const status = await localVmAction(action, target);
         if (action === "run" || action === "start") {
           localVmSeen.add(target.key);
           localVmIdleFor(target).touch();
         }
         if (action === "stop" || action === "remove") localVmIdleFor(target).cancel();
-        return json(res, 200, {
-          ...localVmViewerStatus(status, auth),
-          commands: setupCommands(status.runtime, process.platform, target),
-          idle_timeout_ms: localVmIdleMs(),
-          mode: localVmMode(cfg),
-          max_instances: localVmMaxInstances(cfg),
-        });
+        if (target.space) {
+          if (action === "stop" || action === "remove") clearLocalVmSpaceIdleStop(target.key);
+          if (action === "remove") localVmSeen.delete(target.key);
+        }
+        return json(res, 200, localVmStatusPayload(status, target, auth));
       } finally {
         if (action === "run") localVmProvisionBusy.set(false);
         localVmLifecycleBusy.delete(target.key);
@@ -383,9 +403,7 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
       const target = localVmTargetForStatus(bot.id, url.searchParams.has("threadId") ? bot.threadId : undefined);
       localVmIdleFor(target).touch();
       res.setHeader("cache-control", "private, no-store");
-      return json(res, 200, {
-        image: await containerComputerScreenshot(undefined, undefined, target),
-      });
+      return json(res, 200, { image: await localVmScreenshot(target) });
     }
     // Granted only to the control lease holding this bot's computer, and only with admin scope. The loopback companion
     // sidecar gets the noVNC address (VNC password included); a directly paired phone gets only the lease-bound proxy.
@@ -410,7 +428,10 @@ export function createComputerRoutes(deps: ComputerRouteDeps): RouteHandler {
         return json(res, 409, { error: "Take control of this computer first" });
       }
       const target = localVmTargetForStatus(bot.id, threadId);
-      const status = await containerComputerStatus(undefined, undefined, target);
+      const status = await localVmStatus(target);
+      if (status.backend !== "container") {
+        return json(res, 409, { error: "Phone control is not available for Cua Spaces — open the Space from OpenMausBot on this computer" });
+      }
       if (!status.ready || !status.managed || status.container !== "running" || status.network !== "loopback"
         || !status.viewer_url) {
         return json(res, 409, { error: status.problem ?? "The Local VM is not ready" });

@@ -44,6 +44,7 @@ export type BotPatch = Partial<
   >
 > & {
   computer?: Bot["computer"] | null;
+  vmOs?: Bot["vmOs"] | null;
   connectorTools?: Bot["connectorTools"] | null;
   connectorScopes?: Bot["connectorScopes"] | null;
   acknowledgeLocalAuto?: boolean;

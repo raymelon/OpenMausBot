@@ -10,7 +10,7 @@ import { writeFileAtomic } from "./atomic.ts";
 import { withoutComputerEngine } from "./computer-engine-removal.ts";
 import { newBotDefaultsSchema, type NewBotDefaults } from "./new-bot-defaults.ts";
 import { replaySettings } from "./replay-settings.ts";
-import { EFFORT_LEVELS, type EffortLevel, type LiveSettings } from "../shared/wire.ts";
+import { EFFORT_LEVELS, type EffortLevel, type LiveSettings, type VmOs } from "../shared/wire.ts";
 import { isModelVariant, type InstanceConfigMap, type McpServerSpec, type ModelSelection } from "./contracts.ts";
 import { DEFAULT_WINDOW_MINUTES, MAX_WINDOW_MINUTES } from "./cache-keepwarm.ts";
 import { PROVIDER_ICON_PRESETS, providerIconError } from "../shared/provider-icon.ts";
@@ -102,6 +102,12 @@ const localVmConfigSchema = z.object({
     .min(MIN_LOCAL_VM_IDLE_TIMEOUT_MINUTES)
     .max(MAX_LOCAL_VM_IDLE_TIMEOUT_MINUTES)
     .optional(),
+  /** "cua-spaces" hands Local VMs to the user-installed Cua Spaces CLI
+   * (cua-spaces-computer.ts); target keys differ per backend and OS, so a
+   * switch cold-starts desktops like a mode change does. */
+  backend: z.enum(["container", "cua-spaces"]).optional(),
+  /** Default OS of a Cua Space; a bot's `vmOs` overrides it. */
+  spacesOs: z.enum(["linux", "macos"]).optional(),
 });
 /** A named browser session; its id names a durable Electron partition. */
 const browserProfileSchema = z.object({
@@ -513,7 +519,13 @@ export interface AppConfig extends HelperConfig {
   threads?: { maxConcurrentPerBot: number; eventLogMaxBytes?: number; eventLogRetentionDays?: number };
   context?: { rebuildBytes?: number; compactAt?: number; autoCompact?: boolean; roomCompactAt?: number; roomSessions?: boolean; replayToolHistory?: boolean };
   memory?: { captureQuietMs?: number; tidyHour?: number };
-  localVm?: { mode?: "shared" | "per-bot" | "pool"; maxInstances?: number; idleTimeoutMinutes?: number };
+  localVm?: {
+    mode?: "shared" | "per-bot" | "pool";
+    maxInstances?: number;
+    idleTimeoutMinutes?: number;
+    backend?: LocalVmBackend;
+    spacesOs?: VmOs;
+  };
   features?: { skillAuthoring?: boolean; skillReview?: boolean; skillReviewSteps?: number; showToolCalls?: boolean; browser?: boolean; sharedComputers?: boolean; claudeUserMcp?: boolean; claudeUserSkills?: boolean; llmThreadTitles?: boolean; autoRecall?: boolean; routinesInConversation?: boolean; skillsLibrary?: boolean; shareLearnedSkills?: "off" | "ask" | "auto"; roomMemoryCapture?: boolean; parallelRoomJobs?: boolean; chiefEscalations?: boolean; acpPlanLines?: boolean; agentsToolBridge?: boolean };
   onboarding?: { completedAt?: string; version?: number; reelSeen?: boolean; hintsSeen?: string[]; firstTurnAt?: string };
   browserProfiles?: BrowserProfile[];
@@ -669,6 +681,16 @@ export function localVmMaxInstances(cfg: AppConfig): number {
 
 export function localVmIdleTimeoutMinutes(cfg: AppConfig): number {
   return cfg.localVm?.idleTimeoutMinutes ?? DEFAULT_LOCAL_VM_IDLE_TIMEOUT_MINUTES;
+}
+
+export type LocalVmBackend = "container" | "cua-spaces";
+
+export function localVmBackend(cfg: AppConfig): LocalVmBackend {
+  return cfg.localVm?.backend ?? "container";
+}
+
+export function localVmSpacesOs(cfg: AppConfig): VmOs {
+  return cfg.localVm?.spacesOs ?? "linux";
 }
 
 export function skillAuthoringEnabled(cfg: AppConfig): boolean {

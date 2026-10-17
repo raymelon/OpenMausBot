@@ -41,6 +41,8 @@ export type BotUpdatePatch = Partial<
   >
 > & {
   computer?: Bot["computer"] | null;
+  /** null clears the Cua Spaces OS override to the workspace default. */
+  vmOs?: Bot["vmOs"] | null;
   connectorTools?: Bot["connectorTools"] | null;
   connectorScopes?: Bot["connectorScopes"] | null;
   /** The server's proof the local-auto warning was shown: wire-only, never folded into bot state. */
@@ -53,9 +55,10 @@ export type BotUpdatePatch = Partial<
 
 export type BotStatePatch = Omit<
   BotUpdatePatch,
-  "computer" | "connectorTools" | "connectorScopes" | "acknowledgeLocalAuto" | "applyToAllThreads" | "keepThreadModels" | "threadId"
+  "computer" | "vmOs" | "connectorTools" | "connectorScopes" | "acknowledgeLocalAuto" | "applyToAllThreads" | "keepThreadModels" | "threadId"
 > & {
   computer?: Bot["computer"];
+  vmOs?: Bot["vmOs"];
   connectorTools?: Bot["connectorTools"];
   connectorScopes?: Bot["connectorScopes"];
 };
@@ -111,6 +114,7 @@ const stateOverlay = (patch: BotUpdatePatch): BotStatePatch => {
     computer,
     connectorTools,
     connectorScopes,
+    vmOs,
     ...fields
   } = patch;
   const normalized: BotStatePatch = { ...fields };
@@ -120,6 +124,8 @@ const stateOverlay = (patch: BotUpdatePatch): BotStatePatch => {
   else if (connectorTools !== undefined) normalized.connectorTools = connectorTools;
   if (connectorScopes === null) normalized.connectorScopes = undefined;
   else if (connectorScopes !== undefined) normalized.connectorScopes = connectorScopes;
+  if (vmOs === null) normalized.vmOs = undefined;
+  else if (vmOs !== undefined) normalized.vmOs = vmOs;
   return normalized;
 };
 
