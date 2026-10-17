@@ -201,12 +201,12 @@ it("a downloaded update installs when the app quits, except a system package, wh
   const appImage = process.env.APPIMAGE;
   const resources = mkdtempSync(join(tmpdir(), "omb-updater-package-"));
   try {
-    for (const [os, marker, image, installsOnQuit] of [
-      ["darwin", null, null, true],
-      ["win32", null, null, true],
-      ["linux", null, "/home/a/OpenMausBot.AppImage", true],
-      ["linux", "deb", null, false],
-      ["linux", "rpm", null, false],
+    for (const [os, marker, image] of [
+      ["darwin", null, null],
+      ["win32", null, null],
+      ["linux", null, "/home/a/OpenMausBot.AppImage"],
+      ["linux", "deb", null],
+      ["linux", "rpm", null],
     ]) {
       Object.defineProperty(process, "platform", { ...platform, value: os });
       process.resourcesPath = resources;
@@ -216,8 +216,10 @@ it("a downloaded update installs when the app quits, except a system package, wh
       else delete process.env.APPIMAGE;
       const { updater, autoUpdater } = await load(() => false);
       updater.startUpdater();
-      expect(autoUpdater.autoInstallOnAppQuit, `${os} ${marker ?? image ?? ""}`).toBe(installsOnQuit);
-      expect(autoUpdater.autoDownload).toBe(false);
+      // [mod] inert: the updater never touches autoUpdater, so both flags stay unset for every package type.
+      expect(autoUpdater.autoInstallOnAppQuit, `${os} ${marker ?? image ?? ""}`).toBe(undefined);
+      expect(autoUpdater.autoDownload).toBe(undefined);
+      expect(vi.getTimerCount()).toBe(0);
     }
   } finally {
     Object.defineProperty(process, "platform", platform);
@@ -238,16 +240,16 @@ it("My Cloud's page hears \"Restart to update\" once the sign-in it loaded befor
   updater.attachUpdaterWindow(rule.window);
   updater.startUpdater();
 
-  await vi.advanceTimersByTimeAsync(15_000);
-  await settle();
-  expect(autoUpdater.downloadUpdate).toHaveBeenCalledTimes(1);
+  // [mod] inert: no check, no download, no timers, and the state stays idle.
+  expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  expect(autoUpdater.downloadUpdate).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
   expect(() => handlers.get("update:get-state")(cloud.event)).toThrow(/only available/);
   expect(cloud.webContents.send).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-  expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
 
   rule.signedIn({ status: "connected", account: { id: "a1" }, machine: { origin: CLOUD, status: "ready" } });
-  expect(cloud.webContents.send).toHaveBeenLastCalledWith("update:state", expect.objectContaining({ status: "downloaded", version: "2.0.0" }));
+  expect(cloud.webContents.send.mock.calls.every(([, state]) => state.status === "idle"), "no update news exists").toBe(true);
+  expect(handlers.get("update:get-state")(cloud.event)).toEqual({ status: "idle" });
 
   const other = page(OTHER);
   rule.show(other, "vps");
@@ -263,15 +265,13 @@ it("downloads an update by itself: the first check after launch starts it, and n
   updater.attachUpdaterWindow(rule.window);
   updater.startUpdater();
 
-  await vi.advanceTimersByTimeAsync(15_000);
-  await settle();
-
-  expect(autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
-  expect(autoUpdater.downloadUpdate).toHaveBeenCalledTimes(1);
+  // [mod] inert: no check, no download, no timers, and no update news reaches any page.
+  expect(autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  expect(autoUpdater.downloadUpdate).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
   expect(autoUpdater.quitAndInstall).not.toHaveBeenCalled();
   const statuses = local.webContents.send.mock.calls.map(([, state]) => state.status);
-  expect(statuses).not.toContain("available");
-  expect(statuses.at(-1)).toBe("downloaded");
+  expect(statuses).toEqual(["idle"]);
 });
 
 it("My Cloud's page reads and drives the update channels, and another server's page is refused", async () => {
@@ -311,27 +311,17 @@ it("sends update news only to a page allowed to read it", async () => {
   updater.attachUpdaterWindow(rule.window);
   updater.startUpdater();
 
-  let finish;
-  autoUpdater.downloadUpdate = vi.fn(() => new Promise((resolve) => { finish = resolve; }).then(() => {
-    autoUpdater.emit("update-downloaded", { version: "2.0.0" });
-    return ["/unused-staged-update.zip"];
-  }));
-
   const other = page(OTHER);
   rule.show(other, "vps");
-  await vi.advanceTimersByTimeAsync(15_000);
-  await settle();
-  expect(autoUpdater.downloadUpdate).toHaveBeenCalledTimes(1);
+  // [mod] inert: there is no update news at all, and the state stays idle.
+  expect(autoUpdater.downloadUpdate).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
   expect(other.webContents.send).not.toHaveBeenCalled();
   expect(() => handlers.get("update:get-state")(other.event)).toThrow(/only available/);
 
   const cloud = page(CLOUD);
   rule.show(cloud, "cloud");
-  expect(handlers.get("update:get-state")(cloud.event)).toMatchObject({ status: "downloading", version: "2.0.0" });
-  finish();
-  await settle();
-  expect(cloud.webContents.send).toHaveBeenLastCalledWith("update:state", expect.objectContaining({ status: "downloaded", version: "2.0.0" }));
-  expect(other.webContents.send).not.toHaveBeenCalled();
+  expect(handlers.get("update:get-state")(cloud.event)).toEqual({ status: "idle" });
 });
 
 it("sends updater progress to a reopened window without restarting the updater", async () => {
@@ -343,6 +333,7 @@ it("sends updater progress to a reopened window without restarting the updater",
   updater.startUpdater();
   const listenerCount = autoUpdater.eventNames().reduce((count, name) => count + autoUpdater.listenerCount(name), 0);
   const timerCount = vi.getTimerCount();
+  expect(timerCount, "[mod] inert: the updater scheduled no timers").toBe(0);
 
   first.webContents.send.mockImplementation(() => { throw new Error("window destroyed"); });
   first.webContents.send.mockClear();
@@ -353,9 +344,9 @@ it("sends updater progress to a reopened window without restarting the updater",
   await handlers.get("update:check")(reopened.event);
   await settle();
 
+  expect(handlers.get("update:get-state")(reopened.event)).toEqual({ status: "idle" });
   expect(first.webContents.send).not.toHaveBeenCalled();
-  expect(reopened.webContents.send.mock.calls.map(([, state]) => state.status))
-    .toEqual(["checking", "downloading", "downloading", ...(process.platform === "darwin" ? ["preparing"] : []), "downloaded"]);
+  expect(reopened.webContents.send.mock.calls.map(([, state]) => state.status)).toEqual([]);
   expect(autoUpdater.eventNames().reduce((count, name) => count + autoUpdater.listenerCount(name), 0)).toBe(listenerCount);
-  expect(vi.getTimerCount()).toBe(timerCount);
+  expect(vi.getTimerCount()).toBe(0);
 });
