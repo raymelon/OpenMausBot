@@ -560,6 +560,10 @@ function slog(line) {
   }
 }
 
+// [mod] PostHog analytics is off at the source (src/lib/analytics.ts hardcodes analyticsEnabled() to false);
+// the renderer's own console has no log file, so the marker lands here in server.log.
+slog("[mod] PostHog analytics off, hardcoded (mod patch 2)");
+
 // Synchronous: a fatal exception can end Electron before an async write flushes.
 // uncaughtExceptionMonitor observes Node's fatal path without handling it, so the process still exits.
 installDesktopCrashListeners({

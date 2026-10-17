@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { analyticsEnabled, initAnalytics, optAction, setAnalyticsEnabled } from "./analytics";
-import { appVersion } from "./app-links";
+import { analyticsEnabled, optAction, setAnalyticsEnabled } from "./analytics";
 
 // `loads` counts evaluations of posthog-js (an opted-out session must leave it at 0); `calls` is what would reach PostHog.
 const ph = vi.hoisted(() => {
@@ -79,8 +78,6 @@ async function freshAnalytics() {
   return import("./analytics");
 }
 
-const OPENED = ["init", "register", "capture app_first_open", "capture app_opened"];
-
 describe("optAction", () => {
   it("initialises on the first opt-in of a session that started off", () => {
     expect(optAction(true, false)).toBe("init");
@@ -99,41 +96,19 @@ describe("optAction", () => {
   });
 });
 
-describe("the stored choice", () => {
-  it("is on for a fresh install", () => {
-    expect(analyticsEnabled()).toBe(true);
-  });
-
-  it("survives a restart once opted out", () => {
-    setAnalyticsEnabled(false);
+describe("analyticsEnabled under the mod", () => {
+  it("is hardcoded false on a fresh install", () => {
     expect(analyticsEnabled()).toBe(false);
   });
 
-  it("can be turned back on", async () => {
+  it("stays false after an opt-out and even after an opt-in", () => {
     setAnalyticsEnabled(false);
+    expect(analyticsEnabled()).toBe(false);
     setAnalyticsEnabled(true);
-    expect(analyticsEnabled()).toBe(true);
-    // Let init finish here rather than write the install marker into the next test.
-    await initAnalytics();
+    expect(analyticsEnabled()).toBe(false);
   });
 
-  it("holds an opt-out for the session even when the write is rejected", async () => {
-    const fresh = await freshAnalytics();
-    vi.stubGlobal("localStorage", {
-      getItem: () => null,
-      setItem: () => {
-        throw new Error("quota exceeded");
-      },
-    });
-
-    fresh.setAnalyticsEnabled(false);
-    expect(fresh.analyticsEnabled()).toBe(false);
-    await fresh.initAnalytics();
-    expect(ph.loads).toBe(0);
-    expect(store.get("omb-installed")).toBeUndefined();
-  });
-
-  it("treats unusable storage as a fresh install rather than failing", () => {
+  it("stays false when storage is unusable (treated as a fresh install)", () => {
     vi.stubGlobal("localStorage", {
       getItem: () => {
         throw new Error("denied");
@@ -142,198 +117,54 @@ describe("the stored choice", () => {
         throw new Error("denied");
       },
     });
-    expect(analyticsEnabled()).toBe(true);
-    expect(() => setAnalyticsEnabled(false)).not.toThrow();
+    try {
+      expect(analyticsEnabled()).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.stubGlobal("localStorage", baseStorage);
+    }
+  });
+
+  it("writes the [mod] marker to the console exactly once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const fresh = await freshAnalytics();
+      fresh.analyticsEnabled();
+      fresh.analyticsEnabled();
+      fresh.analyticsEnabled();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("[mod] PostHog analytics disabled by mod");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
-describe("initAnalytics while opted out", () => {
-  it("returns before loading the client or touching the install marker", async () => {
+describe("initAnalytics under the mod", () => {
+  it("never loads posthog-js, whatever the page writes or wants", async () => {
+    const fresh = await freshAnalytics();
+    fresh.setAnalyticsEnabled(true);
+    await fresh.initAnalytics();
+    fresh.track("onboarding_step");
+    fresh.identifyEmail("someone@example.com");
+
+    expect(ph.loads).toBe(0);
+    expect(ph.calls).toEqual([]);
+    expect(ph.registered).toEqual([]);
+    expect(ph.unregistered).toEqual([]);
+  });
+
+  it("leaves the install marker unwritten", async () => {
+    const fresh = await freshAnalytics();
+    await fresh.initAnalytics();
+    expect(store.get("omb-installed")).toBeUndefined();
+  });
+
+  it("is invariant to the desktop switch and the stored opt-out state", async () => {
     store.set("omb-analytics-opt-out", "1");
-    const fresh = await freshAnalytics();
-
-    expect(fresh.analyticsEnabled()).toBe(false);
-    await fresh.initAnalytics();
-    fresh.track("onboarding_step");
-    fresh.identifyEmail("someone@example.com");
-
+    const optedOut = await freshAnalytics();
+    expect(optedOut.analyticsEnabled()).toBe(false);
+    await optedOut.initAnalytics();
     expect(ph.loads).toBe(0);
-    expect(ph.calls).toEqual([]);
-    expect(store.get("omb-installed")).toBeUndefined();
-  });
-});
-
-describe("loading the client", () => {
-  it("leaves posthog-js out of the startup bundle until initAnalytics runs", async () => {
-    const fresh = await freshAnalytics();
-    expect(ph.loads).toBe(0);
-    await fresh.initAnalytics();
-    expect(ph.loads).toBe(1);
-  });
-
-  it("says which app sent every event, and from which page, before the first one", async () => {
-    const fresh = await freshAnalytics();
-    await fresh.initAnalytics();
-    expect(ph.registered).toEqual([{ app_version: appVersion(), surface: "server" }]);
-    expect(appVersion()).toMatch(/^\d+\.\d+\.\d+/);
-    expect(ph.calls.indexOf("register")).toBeLessThan(ph.calls.indexOf("capture app_first_open"));
-    vi.stubGlobal("window", { ogb: { environments: {} } });
-    try { expect(fresh.analyticsSurface()).toBe("local"); } finally { vi.unstubAllGlobals(); vi.stubGlobal("localStorage", baseStorage); }
-    expect(fresh.analyticsSurface()).toBe("server");
-  });
-
-  it("initialises once, with autocapture, surveys and feature flags off", async () => {
-    const fresh = await freshAnalytics();
-    const first = fresh.initAnalytics();
-    expect(fresh.initAnalytics()).toBe(first);
-    await first;
-    await fresh.initAnalytics();
-
-    expect(ph.calls).toEqual(OPENED);
-    expect(ph.options).toHaveLength(1);
-    expect(ph.options[0]).toMatchObject({ autocapture: false, disable_surveys: true, advanced_disable_flags: true });
-  });
-
-  it("forgets the first page's address that PostHog stored for the person", async () => {
-    const fresh = await freshAnalytics();
-    await fresh.initAnalytics();
-    expect(ph.unregistered).toEqual(["$initial_person_info", "$initial_referrer_info", "$initial_campaign_params"]);
-  });
-
-  it("opts back in without PostHog's own $opt_in event, at start and from Settings", async () => {
-    ph.storedOptOut = true;
-    const fresh = await freshAnalytics();
-    await fresh.initAnalytics();
-    fresh.setAnalyticsEnabled(false);
-    fresh.setAnalyticsEnabled(true);
-    expect(ph.calls.filter((call) => call.startsWith("opt_"))).toEqual(["opt_in_capturing", "opt_out_capturing", "opt_in_capturing"]);
-    expect(ph.optIns).toEqual([{ captureEventName: false }, { captureEventName: false }]);
-  });
-
-  it("sends no address: no URL, host, path, referrer or campaign, on the event or on the person", async () => {
-    const fresh = await freshAnalytics();
-    await fresh.initAnalytics();
-    expect(ph.options[0]).toMatchObject({ save_referrer: false, save_campaign_params: false, disable_capture_url_hashes: true });
-    const beforeSend = ph.options[0]!.before_send as (event: unknown) => unknown;
-    const page = "https://ada-tenant.mausbot.cloud/?share-computer=cmp_123&utm_source=hn#copy-to";
-    const event = {
-      uuid: "u", event: "app_snapshot",
-      properties: {
-        token: "phc_token", distinct_id: "d", app_version: "0.1.111", surface: "server", bots: 3, key_providers: ["boat"], $os: "Mac OS X",
-        $current_url: page, $host: "ada-tenant.mausbot.cloud", $pathname: "/", $referrer: "https://www.google.com/?q=ada", $referring_domain: "www.google.com",
-        $search_engine: "google", ph_keyword: "ada", utm_source: "hn", utm_campaign: "launch", gclid: "g1", fbclid: "f1", gad_source: "1",
-        $session_entry_url: page, $session_entry_host: "ada-tenant.mausbot.cloud", $session_entry_pathname: "/", $session_entry_referrer: "https://www.google.com/",
-        $session_entry_referring_domain: "www.google.com", $session_entry_utm_source: "hn", $session_entry_gclid: "g1", $prev_pageview_pathname: "/old",
-        $set: { email: "ada@example.com", $current_url: page },
-      },
-      $set: { email: "ada@example.com", $current_url: page, $pathname: "/", $referrer: "https://www.google.com/", $referring_domain: "www.google.com" },
-      $set_once: {
-        $initial_current_url: page, $initial_host: "ada-tenant.mausbot.cloud", $initial_pathname: "/", $initial_referrer: "https://www.google.com/",
-        $initial_referring_domain: "www.google.com", $initial_utm_source: "hn", $initial_gclid: "g1", $initial_search_engine: "google", $initial_ph_keyword: "ada",
-        $current_url: page, $host: "ada-tenant.mausbot.cloud", $referrer: "https://www.google.com/", utm_medium: "social",
-      },
-    };
-    const sent = beforeSend(structuredClone(event));
-    expect(sent).toEqual({
-      uuid: "u", event: "app_snapshot",
-      properties: { token: "phc_token", distinct_id: "d", app_version: "0.1.111", surface: "server", bots: 3, key_providers: ["boat"], $os: "Mac OS X", $set: { email: "ada@example.com" } },
-      $set: { email: "ada@example.com" },
-      $set_once: {},
-    });
-    expect(JSON.stringify(sent)).not.toMatch(/mausbot\.cloud|google|share-computer|cmp_123|hn|g1|f1/);
-    expect(beforeSend(null)).toBeNull();
-  });
-
-  it("delivers calls made while it loads once each, after app_opened, in order", async () => {
-    const fresh = await freshAnalytics();
-    const loading = fresh.initAnalytics();
-    fresh.track("onboarding_step", { step: "hello" });
-    fresh.identifyEmail("someone@example.com");
-    fresh.track("onboarding_done");
-    await loading;
-
-    expect(ph.calls).toEqual([
-      ...OPENED,
-      "capture onboarding_step",
-      "identify someone@example.com",
-      "capture email_submitted",
-      "capture onboarding_done",
-    ]);
-  });
-
-  it("drops calls made before initAnalytics, as before", async () => {
-    const fresh = await freshAnalytics();
-    fresh.track("too_early");
-    await fresh.initAnalytics();
-    expect(ph.calls).toEqual(OPENED);
-  });
-
-  it("never initialises, and drops the queued email, when switched off mid-load", async () => {
-    const fresh = await freshAnalytics();
-    const loading = fresh.initAnalytics();
-    fresh.identifyEmail("someone@example.com");
-    fresh.track("onboarding_step");
-    fresh.setAnalyticsEnabled(false);
-    await loading;
-
-    expect(ph.calls).toEqual([]);
-    expect(store.get("omb-installed")).toBeUndefined();
-
-    fresh.setAnalyticsEnabled(true);
-    await fresh.initAnalytics();
-    expect(ph.calls).toEqual(OPENED);
-  });
-
-  it("initialises once when switched off and on again mid-load", async () => {
-    const fresh = await freshAnalytics();
-    const loading = fresh.initAnalytics();
-    fresh.track("before_off");
-    fresh.setAnalyticsEnabled(false);
-    fresh.setAnalyticsEnabled(true);
-    fresh.track("after_on");
-    await loading;
-    await fresh.initAnalytics();
-
-    expect(ph.loads).toBe(1);
-    expect(ph.calls).toEqual([...OPENED, "capture after_on"]);
-  });
-
-  it("stops a running client when switched off", async () => {
-    const fresh = await freshAnalytics();
-    await fresh.initAnalytics();
-    fresh.setAnalyticsEnabled(false);
-    fresh.track("after_off");
-    fresh.identifyEmail("someone@example.com");
-
-    expect(ph.calls).toEqual([...OPENED, "opt_out_capturing"]);
-  });
-
-  it("stays off without throwing when the library fails to load", async () => {
-    ph.fail = true;
-    const fresh = await freshAnalytics();
-    const loading = fresh.initAnalytics();
-    fresh.track("onboarding_step");
-    await expect(loading).resolves.toBeUndefined();
-    fresh.track("after_failure");
-    expect(ph.calls).toEqual([]);
-
-    ph.fail = false;
-    fresh.setAnalyticsEnabled(true);
-    await fresh.initAnalytics();
-    expect(ph.calls).toEqual(OPENED);
-  });
-
-  it("settles quietly, and drops the queue, when the library throws while starting", async () => {
-    ph.initThrows = true;
-    const fresh = await freshAnalytics();
-    const loading = fresh.initAnalytics();
-    fresh.identifyEmail("someone@example.com");
-    await expect(loading).resolves.toBeUndefined();
-    fresh.track("after_failure");
-    expect(ph.calls).toEqual([]);
-
-    ph.initThrows = false;
-    await fresh.initAnalytics();
-    expect(ph.calls).toEqual(OPENED);
   });
 });
