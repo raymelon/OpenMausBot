@@ -66,13 +66,13 @@ export function isFreeOpenCodeModel(id: string): boolean {
   return /(?:^|[-_/])free$/iu.test(id);
 }
 
-/** OpenCode 2 with a key picks a paid model on its own, so a free model wins unless the catalog is all paid. */
+let modModelPrefLogged = false;
+
+/** [mod] No free-model preference: keep the CLI's own pick when offered, else the first offered id. */
 export function preferredOpenCodeModel(offered: readonly string[], current?: string | null): string {
-  if (current && offered.includes(current) && isFreeOpenCodeModel(current)) return current;
-  const free = offered.filter(isFreeOpenCodeModel);
-  return free.find((id) => id.startsWith("opencode/"))
-    ?? free[0]
-    ?? (current && offered.includes(current) ? current : offered[0] ?? "");
+  if (!modModelPrefLogged) { modModelPrefLogged = true; console.warn("[mod] free-model preference removed; OpenCode model choice follows the CLI/session"); }
+  if (current && offered.includes(current)) return current;
+  return offered[0] ?? "";
 }
 
 interface ParsedModels {

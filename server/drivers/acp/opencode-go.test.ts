@@ -67,7 +67,7 @@ describe("OpenCode catalog", () => {
       JSON.stringify({ name: "Retired", status: "deprecated" }, null, 2),
     ].join("\n"));
 
-    expect(models?.default).toBe("opencode/big-pickle");
+    expect(models?.default).toBe("openrouter/vendor/model-v2");
     expect(models?.options).toEqual([
       expect.objectContaining({ id: "openrouter/vendor/model-v2", label: "OpenRouter · Vendor Model" }),
       expect.objectContaining({
@@ -512,12 +512,13 @@ describe("OpenCode catalog discovery from the ACP session", () => {
     expect(catalogFromOpenCodeSession({ configOptions: [] })).toBeNull();
   });
 
-  it("prefers OpenCode's own pick when it is free, and a free model when it is not", () => {
+  it("keeps OpenCode's own pick when offered, else the first offered id", () => {
     const offered = ["opencode/claude-sonnet-5-5", "opencode/big-pickle", "opencode/longcat-2.5-preview-free"];
+    expect(preferredOpenCodeModel(offered, "opencode/claude-sonnet-5-5")).toBe("opencode/claude-sonnet-5-5");
     expect(preferredOpenCodeModel(offered, "opencode/longcat-2.5-preview-free")).toBe("opencode/longcat-2.5-preview-free");
-    expect(preferredOpenCodeModel(offered, "opencode/claude-sonnet-5-5")).toBe("opencode/longcat-2.5-preview-free");
+    expect(preferredOpenCodeModel(offered, "opencode/not-listed")).toBe("opencode/claude-sonnet-5-5");
+    expect(preferredOpenCodeModel(offered)).toBe("opencode/claude-sonnet-5-5");
     parseOpenCodeModelsOutput(["opencode/big-pickle", JSON.stringify({ cost: { input: 0, output: 0 } })].join("\n"));
-    expect(preferredOpenCodeModel(offered, "opencode/big-pickle")).toBe("opencode/big-pickle");
     expect(preferredOpenCodeModel(["anthropic/claude-sonnet-5", "openai/gpt-6"], "openai/gpt-6")).toBe("openai/gpt-6");
     expect(preferredOpenCodeModel([], null)).toBe("");
   });
@@ -557,7 +558,7 @@ describe("OpenCode catalog discovery from the ACP session", () => {
         FAKE_ACP_MODELS: "opencode/claude-sonnet-5-5,opencode/longcat-2.5-preview-free",
       }, FAKE_CLI);
       expect(found.options.map((option) => option.id)).toEqual(["opencode/claude-sonnet-5-5", "opencode/longcat-2.5-preview-free"]);
-      expect(found.default).toBe("opencode/longcat-2.5-preview-free");
+      expect(found.default).toBe("opencode/claude-sonnet-5-5");
     } finally {
       await removeTempDir(scratch);
     }
@@ -1069,7 +1070,7 @@ describe("OpenCode model choice without a saved model", () => {
     resetOpenCodeModelCache();
   });
 
-  it("runs a free model, not OpenCode's own paid default", async () => {
+  it("runs OpenCode's own pick when no model is saved", async () => {
     const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-paid-default-"));
     const dump = join(scratch, "rpc");
     const driver = createOpenCodeDriver(async () => ({ default: "", options: [] }));
@@ -1086,12 +1087,9 @@ describe("OpenCode model choice without a saved model", () => {
     await instance.adapter.sendTurn({ threadId: "t-no-model", text: "hello" });
     expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: true });
     expect(recorder.events.find((event) => event.type === "session.started")).toMatchObject({
-      model: "opencode/longcat-2.5-preview-free",
+      model: "opencode/claude-sonnet-5-5",
     });
     expect(recorder.events.some((event) => event.type === "runtime.notice")).toBe(false);
-    expect(JSON.parse(readFileSync(`${dump}.config.json`, "utf8"))).toEqual([{
-      method: "session/set_config_option",
-      params: { sessionId: "fake-acp-session", configId: "model", value: "opencode/longcat-2.5-preview-free" },
-    }]);
+    expect(existsSync(`${dump}.config.json`)).toBe(false);
   });
 });
