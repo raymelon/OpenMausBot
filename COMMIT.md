@@ -1,16 +1,16 @@
-# feat: Attach OMB to a manually created Space by name, attach-only (mod patch 9)
+# feat: Stop preparing and bundling the Windows cua-driver exe (mod patch 10)
 
 Summary
 
-- Add the `localVm.spacesName` config key (schema, `AppConfig` and the `localVmSpacesName` helper) in `server/config.ts`, and surface it in the config status payload so it round-trips GET/PATCH
-- Replace the shared target's derived Space name with the configured one in `cuaSpaceFor`, carrying `attach: true` and no title, so nothing ever renames the user's Space (`cuaSpaceRetitle` no-ops without a title)
-- Adopt the configured Space in `cuaSpaceStatus` on first sight with the existing bare `{ name }` receipt and the plan's `[mod]` log line; a missing configured Space reports "The configured Cua Space does not exist; create it in Cua with this exact name" with `create_supported` false, so no auto-wake or Create path can build it
-- Fence name changes like a mode change in the config PATCH route (`server/routes/config.ts`, where this base keeps the PR's fence), folded into `changingLocalVmTargets`
-- Add the plan's test cases to `cua-spaces-computer.test.ts` and `cua-spaces-api.test.ts`; they fail when the patch is reverted, and the pre-existing three composio cases in `index.test.ts` remain the only failures there
+- Delete the four Windows cua packaging scripts: `scripts/prepare-cua-win.mjs`, `scripts/cua-windows-background.mjs`, `scripts/cua-windows-background.test.mjs` and `scripts/smoke-cua-win-embedded.mjs`
+- Drop the `build:cua:win` and `smoke:cua-win` entries from `package.json`; `package:win` goes straight to `electron-builder --win` after `package:prepare`
+- Remove the `win.extraResources` block in `electron-builder.yml` that shipped `dist-native/cua-win32-x64/cua-driver.exe`, `cua-driver-background.exe` and `cua-sdk`; the cloudflared, browser and duckdb entries and the mac/linux cua blocks stay untouched
+- Keep the `@trycua/cua-driver` dependency and `electron/cua.mjs` untouched, so the host-driver lookup paths and the embedded node import still resolve on Windows as before
+- No docs edited; `docs/verification/local-computer-launch.md` still names the deleted `scripts/cua-windows-background.test.mjs` and is left for a later pass
 
-Problem: The dev creates one cua Space by hand for OpenMausBot's use, but the patched PR derives the Space name from bot/seat labels and creates it itself, and a dev-owned Space without a receipt reports "not by this OpenMausBot" so every lifecycle action refuses it.
+Problem: The Windows packaging pipeline staged and shipped the embedded cua driver binaries - `cua-driver.exe`, its background launcher and `cua-sdk` - as `win.extraResources`, with `package:win` building them through `build:cua:win` and a smoke test (`smoke:cua-win`) locking the whole path in. The mod's patch 10 drops that embedded bundle from the Windows installer, so the prepare steps, the background launcher staging and their test only served the bundling being removed.
 
-Solution: Let config name the Space to attach to: the shared target uses `localVm.spacesName` with `attach: true`, the node adopts it on first sight with a bare receipt, and every create/rename/delete path is closed for it — attach-only, aided by patch 8's removal lock.
+Solution: Delete the four scripts, unhook `package:win` from `build:cua:win`, and drop the `win.extraResources` cua block in `electron-builder.yml`, keeping the `@trycua/cua-driver` dependency, `electron/cua.mjs` and every other `extraResources` entry as they are.
 
 Details
 
