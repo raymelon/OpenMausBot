@@ -76,7 +76,7 @@ export interface ConfigRouteDeps {
   lendingEnabled(): boolean;
   providerConfigs(): InstanceConfigMap;
   localVmIdleMs(): number;
-  localVmIdles: { values(): Iterable<Pick<LocalVmIdleTimer, "setIdleMs">> };
+  localVmIdles: { values(): Iterable<Pick<LocalVmIdleTimer, "setIdleMs" | "setAutoStop">> };
   localVmActiveThreads: { readonly size: number };
   localVmLifecycleBusy: { readonly size: number };
   localVmImageBusy: Pick<BusyFlag, "get">;
@@ -559,6 +559,9 @@ export function createConfigRoutes(deps: ConfigRouteDeps): RouteHandler {
         throw error;
       }
       for (const key of resetKeys) if (key) forgetKey(key);
+      if (patch.localVm?.autoStop !== undefined) {
+        for (const idle of localVmIdles.values()) idle.setAutoStop(patch.localVm.autoStop);
+      }
       if (patch.localVm?.idleTimeoutMinutes !== undefined) {
         for (const idle of localVmIdles.values()) idle.setIdleMs(localVmIdleMs());
       }

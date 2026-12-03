@@ -102,6 +102,9 @@ const localVmConfigSchema = z.object({
     .min(MIN_LOCAL_VM_IDLE_TIMEOUT_MINUTES)
     .max(MAX_LOCAL_VM_IDLE_TIMEOUT_MINUTES)
     .optional(),
+  /** Suspend an idle Local VM, default true. Off keeps `idleTimeoutMinutes` as
+   * the stored preference without arming a timer. */
+  autoStop: z.boolean().optional(),
   /** "cua-spaces" hands Local VMs to the user-installed Cua Spaces CLI
    * (cua-spaces-computer.ts); target keys differ per backend and OS, so a
    * switch cold-starts desktops like a mode change does. */
@@ -526,6 +529,7 @@ export interface AppConfig extends HelperConfig {
     mode?: "shared" | "per-bot" | "pool";
     maxInstances?: number;
     idleTimeoutMinutes?: number;
+    autoStop?: boolean;
     backend?: LocalVmBackend;
     spacesOs?: VmOs;
     spacesName?: string;
@@ -685,6 +689,10 @@ export function localVmMaxInstances(cfg: AppConfig): number {
 
 export function localVmIdleTimeoutMinutes(cfg: AppConfig): number {
   return cfg.localVm?.idleTimeoutMinutes ?? DEFAULT_LOCAL_VM_IDLE_TIMEOUT_MINUTES;
+}
+
+export function localVmAutoStop(cfg: AppConfig): boolean {
+  return cfg.localVm?.autoStop !== false;
 }
 
 export type LocalVmBackend = "container" | "cua-spaces";

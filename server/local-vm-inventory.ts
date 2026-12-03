@@ -48,6 +48,7 @@ export function shouldArmLocalVmIdle(
  * precedes inspection so deletion, relabeling and idle stop cannot race. */
 export function createLocalVmIdleTimer(target: LocalVmTarget, deps: {
   idleMs: number;
+  autoStop?: boolean;
   busy: () => boolean;
   claim: () => () => void;
   status: () => Promise<LocalVmStatus>;
@@ -71,7 +72,7 @@ export function createLocalVmIdleTimer(target: LocalVmTarget, deps: {
     } finally {
       release();
     }
-  });
+  }, deps.autoStop ?? true);
 }
 
 /** An owned running Space survives server restarts. Discovery arms the same

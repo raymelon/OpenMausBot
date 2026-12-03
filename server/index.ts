@@ -167,6 +167,7 @@ import {
   loadConfig,
   changedInstanceIds,
   engineLaunches,
+  localVmAutoStop,
   localVmBackend,
   localVmIdleTimeoutMinutes,
   localVmMaxInstances,
@@ -6847,7 +6848,9 @@ function localVmIdleFor(target: LocalVmTarget): LocalVmIdleTimer {
   if (idle) return idle;
   idle = createLocalVmIdleTimer(target, {
     idleMs: localVmIdleMs(),
-    busy: () => localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(target.key) || localVmActiveThreads.has(target.key),
+    autoStop: localVmAutoStop(cfg),
+    busy: () => localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(target.key) ||
+      localVmActiveThreads.has(target.key) || localVmLeaseFor(target).current(localVmOwnerBusy) !== null,
     claim: () => {
       localVmLifecycleBusy.add(target.key);
       return () => { localVmLifecycleBusy.delete(target.key); };
@@ -13229,7 +13232,7 @@ function localVmStatusPayload(status: LocalVmStatus, target: LocalVmTarget, auth
     ...localVmViewerStatus(status, auth),
     stop_reason: localVmStopReason(target.key, status),
     commands: localVmSetupCommands(status, target),
-    idle_timeout_ms: localVmIdleMs(),
+    idle_timeout_ms: localVmAutoStop(cfg) ? localVmIdleMs() : 0,
     mode: localVmMode(cfg),
     max_instances: localVmMaxInstances(cfg),
   };
@@ -13383,7 +13386,7 @@ function configStatus() {
     localVm: {
       mode: localVmMode(cfg),
       maxInstances: localVmMaxInstances(cfg),
-      idleTimeoutMinutes: localVmIdleTimeoutMinutes(cfg),
+      idleTimeoutMinutes: localVmAutoStop(cfg) ? localVmIdleTimeoutMinutes(cfg) : 0,
       backend: localVmBackend(cfg),
       spacesOs: localVmSpacesOs(cfg),
       // [mod] attach-only: the user-created Space this app attaches to in
